@@ -1,0 +1,66 @@
+name: FocusCut Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-test-package:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          $ffmpegDir = (Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).DirectoryName
+          if ($ffmpegDir) {
+            Add-Content -Path $env:GITHUB_PATH -Value $ffmpegDir
+          }
+          ffmpeg -version | Select-Object -First 1
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install --no-audit --no-fund
+
+      - name: Run full Windows verification (cargo test + 18-command CLI + FFmpeg export + frontend)
+        shell: pwsh
+        run: pwsh scripts/verify.ps1
+
+      - name: Build Tauri 2 Windows installers (NSIS .exe + MSI)
+        shell: pwsh
+        run: .\frontend\node_modules\.bin\tauri.cmd build
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: FocusCut-Windows-Installers
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+            target/release/focuscut-cli.exe
+          if-no-files-found: warn

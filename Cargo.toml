@@ -1,0 +1,39 @@
+[workspace]
+members = [
+    "crates/focuscut-core",
+    "crates/focuscut-media",
+    "crates/focuscut-capture",
+    "crates/focuscut-cli",
+    "src-tauri",
+]
+default-members = [
+    "crates/focuscut-core",
+    "crates/focuscut-media",
+    "crates/focuscut-capture",
+    "crates/focuscut-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+windows-sys = "0.59"
+
+focuscut-core = { path = "crates/focuscut-core" }
+focuscut-media = { path = "crates/focuscut-media" }
+focuscut-capture = { path = "crates/focuscut-capture" }

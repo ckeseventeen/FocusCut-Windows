@@ -1,0 +1,8 @@
+# 踩坑清单（Windows）
+
+| 日期 | 现象 | 原因 | 正确做法 |
+|---|---|---|---|
+| 2026-12-28 | Windows 下对刚写入的目标 JSON 执行 `fs::rename` 偶发 `PermissionDenied` | Defender / 文件索引器 / 预览句柄短暂占用目标文件 | `write_bytes_atomically` 先 `sync_all()` 并 drop 句柄，再对 `PermissionDenied`/`AlreadyExists` 做最多 6 次 15ms 重试 |
+| 2026-12-28 | 若将磁盘 `TrackType` 改为 `"windows_screen"` 会无法读取 macOS 录制的 `.focuscut` v1 包 | `schemaVersion = 1` 枚举是跨平台锁定契约 | 磁盘 JSON 保留 `"mac_screen"`，仅在 UI 层显示为「桌面屏幕」 |
+| 2026-12-28 | 提词器悬浮窗被录屏软件或腾讯会议/Teams 拍进画面 | 普通顶置窗不排除捕获管线 | 调用 Win32 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`（`0x11`，Win10 2004+ 支持） |
+| 2026-12-28 | `src-tauri` 依赖 `webkit2gtk` 导致无桌面 Linux 开发机无法直接编 Tauri GUI crate | Tauri 2 在 Linux 上需要 GTK/WebKit2GTK 系统库 | Workspace `default-members` 设为纯 Rust/媒体/CLI 4 个 crate；Linux CI/本地跑 `verify.sh`，`windows-latest` CI 编译并打包真实 `.exe` / `.msi` |

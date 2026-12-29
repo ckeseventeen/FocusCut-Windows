@@ -1,0 +1,23 @@
+# Rust / Cargo
+/target
+**/target
+Cargo.lock
+
+# Node / Frontend
+frontend/node_modules
+frontend/dist
+frontend/*.tsbuildinfo
+
+# Tauri generated
+src-tauri/gen
+
+# Local FocusCut packages & media
+*.focuscut/
+samples/real/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.tmp
+.vscode/
+.idea/
