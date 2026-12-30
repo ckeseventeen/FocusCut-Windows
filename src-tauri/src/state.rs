@@ -183,6 +183,7 @@ mod tests {
         let pkg = ProjectPackage::new(&dir);
         let proj = pkg.load_project().unwrap();
         let base = pkg.load_timeline_or_default(proj.source_duration_us).unwrap();
+        let base_count = base.zooms.len();
         let tl1 = TimelineEditor::upsert_zoom(
             &base,
             proj.source_duration_us,
@@ -205,7 +206,7 @@ mod tests {
             1.8,
         )
         .unwrap();
-        assert_eq!(tl2.zooms.len(), 2);
+        assert_eq!(tl2.zooms.len(), base_count + 2);
         let mut trimmed = tl2.clone();
         let removed_id = trimmed.zooms[0].id.clone();
         trimmed.zooms.retain(|z| z.id != removed_id);
@@ -220,6 +221,8 @@ mod tests {
             2.0,
         )
         .unwrap();
-        assert_eq!(tl3.zooms.len(), 2);
+        assert_eq!(tl3.zooms.len(), base_count + 2);
+        let unique_ids: std::collections::HashSet<_> = tl3.zooms.iter().map(|z| &z.id).collect();
+        assert_eq!(unique_ids.len(), tl3.zooms.len());
     }
 }
