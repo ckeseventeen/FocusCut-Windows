@@ -6,6 +6,8 @@ pub enum WavError {
     InvalidFormat(String),
     #[error("unsupported bits per sample: {0} (expected 16 or 24)")]
     UnsupportedBitDepth(u16),
+    #[error("WAV payload exceeds 4GB RIFF limit ({0} bytes)")]
+    FileTooLarge(usize),
 }
 
 /// Signed integer PCM WAV representation (16-bit or 24-bit stored in `i32`).
@@ -50,11 +52,11 @@ impl PcmWaveFile {
 
     pub fn peak(&self, start_frame: usize, end_frame: usize) -> i32 {
         let ch = self.channels as usize;
-        if ch == 0 {
+        if ch == 0 || start_frame >= end_frame {
             return 0;
         }
-        let s = (start_frame * ch).min(self.samples.len());
-        let e = (end_frame * ch).min(self.samples.len());
+        let e = end_frame.saturating_mul(ch).min(self.samples.len());
+        let s = start_frame.saturating_mul(ch).min(e);
         self.samples[s..e]
             .iter()
             .map(|v| v.saturating_abs())
@@ -85,7 +87,13 @@ impl PcmWaveFile {
             } else if chunk_id == b"data" {
                 pcm_bytes = Some(&data[body_start..body_end]);
             }
-            offset = body_start + chunk_size + (chunk_size % 2);
+            let Some(next) = body_start
+                .checked_add(chunk_size)
+                .and_then(|v| v.checked_add(chunk_size % 2))
+            else {
+                break;
+            };
+            offset = next;
         }
 
         let (audio_format, channels, sample_rate, bits_per_sample) =
@@ -102,11 +110,15 @@ impl PcmWaveFile {
 
         let samples = match bits_per_sample {
             16 => raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]) as i32)
                 .collect(),
             24 => raw
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|b| {
                     let v = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
                     if (v & 0x0080_0000) != 0 {
@@ -127,15 +139,25 @@ impl PcmWaveFile {
         })
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn try_encode(&self) -> Result<Vec<u8>, WavError> {
         let bytes_per_sample = if self.bits_per_sample == 16 { 2usize } else { 3usize };
-        let data_size = self.samples.len() * bytes_per_sample;
+        let data_size = self
+            .samples
+            .len()
+            .checked_mul(bytes_per_sample)
+            .ok_or(WavError::FileTooLarge(usize::MAX))?;
+        let riff_size = (data_size as u64)
+            .checked_add(36)
+            .ok_or(WavError::FileTooLarge(data_size))?;
+        if riff_size > u32::MAX as u64 {
+            return Err(WavError::FileTooLarge(data_size));
+        }
         let block_align = self.channels as u32 * bytes_per_sample as u32;
         let byte_rate = self.sample_rate * block_align;
         let mut out = Vec::with_capacity(44 + data_size);
 
         out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&((36 + data_size) as u32).to_le_bytes());
+        out.extend_from_slice(&(riff_size as u32).to_le_bytes());
         out.extend_from_slice(b"WAVE");
         out.extend_from_slice(b"fmt ");
         out.extend_from_slice(&16u32.to_le_bytes());
@@ -161,6 +183,11 @@ impl PcmWaveFile {
                 out.push(((c >> 16) & 0xFF) as u8);
             }
         }
-        out
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("WAV payload exceeds 4GB RIFF limit; use try_encode() for fallible encoding")
     }
 }

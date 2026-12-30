@@ -1,11 +1,13 @@
-use crate::compositor::{CompositorResources, FrameCompositor};
-use crate::export_audio::{rename_replacing, render_mixed_audio};
+use crate::compositor::{active_layout_at, CompositorResources, FrameCompositor};
+use crate::export_audio::{
+    collect_output_sample_times_us, empty_transcript, load_cues, open_sources, receipt,
+    rename_replacing, render_mixed_audio, TempPathGuard,
+};
 use crate::ffmpeg::{FfmpegError, FfmpegTools};
-use crate::video_decoder::PrimaryFrameSource;
 use focuscut_core::audio::NormalizationReport;
 use focuscut_core::constants::AppConstants;
 use focuscut_core::export::FcpxmlExporter;
-use focuscut_core::model::{SegmentStatus, Timeline};
+use focuscut_core::model::{Layout, Timeline};
 use focuscut_core::package::{write_bytes_atomically, ProjectPackage, ProjectPackageError};
 use focuscut_core::subtitles::{SubtitleCleanupOptions, SubtitleGenerator};
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,7 @@ pub struct ExportOptions {
     pub output_path: PathBuf,
     pub normalize_loudness: bool,
     pub fps_override: Option<u32>,
+    pub max_gif_frames: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +79,10 @@ impl ExportService {
             )));
         }
         let media_dir = fs::canonicalize(pkg.media_dir()).unwrap_or_else(|_| pkg.media_dir());
-        let parent = out.parent().unwrap_or_else(|| Path::new("."));
+        let parent = match out.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
         if let Ok(canon_parent) = fs::canonicalize(parent) {
             if canon_parent.starts_with(&media_dir) {
                 return Err(ExportError::InvalidOutputPath(
@@ -99,11 +105,7 @@ impl ExportService {
         Self::validate_output_path(pkg, &opts.output_path)?;
         let started = Instant::now();
         let project = pkg.load_project()?;
-        let timeline: Timeline = if pkg.timeline_json().exists() {
-            serde_json::from_slice(&pkg.load_timeline_data()?)?
-        } else {
-            Timeline::default()
-        };
+        let timeline = pkg.load_timeline_or_default(project.source_duration_us)?;
         if let Some(parent) = opts.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -120,13 +122,7 @@ impl ExportService {
                 let tr = if pkg.transcript_json().exists() {
                     pkg.load_transcript()?
                 } else {
-                    focuscut_core::model::Transcript {
-                        schema_version: 1,
-                        language: "zh".into(),
-                        model: "none".into(),
-                        words: Vec::new(),
-                        silences: Vec::new(),
-                    }
+                    empty_transcript()
                 };
                 let (cues, _) =
                     SubtitleGenerator::generate(&tr, &timeline, &SubtitleCleanupOptions::default());
@@ -157,48 +153,39 @@ impl ExportService {
 
         let temp_dir = pkg.derived_dir().join(format!("export_{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&temp_dir)?;
+        let _temp_dir_guard = TempPathGuard::dir(temp_dir.clone());
         let temp_wav = temp_dir.join("mix.wav");
         let lufs_report =
             render_mixed_audio(pkg, project, timeline, opts.normalize_loudness, &temp_wav)?;
 
-        let temp_mp4 = opts
-            .output_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".fc_export_{}.mp4", Uuid::new_v4().simple()));
+        let out_parent = match opts.output_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let temp_mp4 = out_parent.join(format!(".fc_export_{}.mp4", Uuid::new_v4().simple()));
+        let mut temp_mp4_guard = TempPathGuard::file(temp_mp4.clone());
 
         let events = pkg.load_mouse_events().unwrap_or_default();
         let redactions = pkg.load_redactions().unwrap_or_default();
-        let cues = if project.style.subtitles_burn_enabled && pkg.transcript_json().exists() {
-            pkg.load_transcript()
-                .ok()
-                .map(|tr| SubtitleGenerator::generate(&tr, timeline, &SubtitleCleanupOptions::default()).0)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let cues = load_cues(pkg, project, timeline);
         let res = CompositorResources::build(&events, &pkg.root, &project.style);
-        let render_w = out_w.min(1280);
-        let render_h = ((out_h as u64 * render_w as u64) / out_w as u64).max(2) as u32;
-        let mut frame_src = PrimaryFrameSource::open(pkg, project, render_w, render_h, fps, Some(&ff));
+        let (mut primary_src, mut ios_src, mut cam_src) =
+            open_sources(pkg, project, out_w, out_h, fps, &ff);
         let sample_times = collect_output_sample_times_us(timeline, fps);
         let has_audio = temp_wav.exists() && fs::metadata(&temp_wav).is_ok_and(|m| m.len() > 44);
 
         let mut cmd = Command::new(&ff.ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
-            .args(["-s", &format!("{render_w}x{render_h}"), "-r", &fps.to_string(), "-i", "pipe:0"]);
+            .args(["-s", &format!("{out_w}x{out_h}"), "-r", &fps.to_string(), "-i", "pipe:0"]);
         if has_audio {
             cmd.arg("-i").arg(&temp_wav);
-        }
-        if render_w != out_w || render_h != out_h {
-            cmd.args(["-vf", &format!("scale={out_w}:{out_h}:flags=fast_bilinear")]);
         }
         cmd.args(["-c:v", &encoder, "-pix_fmt", "yuv420p"]);
         if encoder == "libx264" {
             cmd.args(["-preset", "veryfast", "-crf", "20"]);
         }
         if has_audio {
-            cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
+            cmd.args(["-c:a", "aac", "-b:a", "128k"]);
         }
         cmd.args(["-movflags", "+faststart"]).arg(&temp_mp4);
         cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
@@ -208,28 +195,42 @@ impl ExportService {
             .stdin
             .take()
             .ok_or_else(|| ExportError::InvalidOutputPath("failed to open ffmpeg stdin".into()))?;
+        let mut write_err: Option<std::io::Error> = None;
 
         for source_us in &sample_times {
             let cue = SubtitleGenerator::active_cue(*source_us, &cues);
-            let src_img = frame_src.frame_at(*source_us);
+            let is_ios = active_layout_at(*source_us, timeline) == Layout::IosShowcase;
+            let src_img = if is_ios {
+                ios_src.frame_at(*source_us).or_else(|| primary_src.frame_at(*source_us))
+            } else {
+                primary_src.frame_at(*source_us)
+            };
+            let cam_img = cam_src.frame_at(*source_us);
             let frame = FrameCompositor::render_frame(
-                render_w, render_h, *source_us, &project.style, timeline, src_img, None, &events,
+                out_w, out_h, *source_us, &project.style, timeline, src_img, cam_img, &events,
                 &redactions, cue, &res, false,
             );
-            if stdin.write_all(frame.as_raw()).is_err() {
+            if let Err(err) = stdin.write_all(frame.as_raw()) {
+                write_err = Some(err);
                 break;
             }
         }
         drop(stdin);
         let output = child.wait_with_output()?;
-        let _ = fs::remove_dir_all(&temp_dir);
         if !output.status.success() {
-            let _ = fs::remove_file(&temp_mp4);
-            return Err(ExportError::Ffmpeg(FfmpegError::CommandFailed(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = match (stderr.is_empty(), write_err) {
+                (false, _) => stderr,
+                (true, Some(e)) => format!("ffmpeg pipe write failed: {e}"),
+                (true, None) => format!("ffmpeg exited with status {}", output.status),
+            };
+            return Err(ExportError::Ffmpeg(FfmpegError::CommandFailed(detail)));
+        }
+        if let Some(err) = write_err {
+            return Err(ExportError::Io(err));
         }
         rename_replacing(&temp_mp4, &opts.output_path)?;
+        temp_mp4_guard.disarm();
         Ok(receipt("mp4", &opts.output_path, started, sample_times.len() as u64, Some(encoder), lufs_report)?)
     }
 
@@ -247,18 +248,24 @@ impl ExportService {
         };
         let fps = opts.fps_override.unwrap_or(AppConstants::GIF_DEFAULT_FPS).clamp(1, 30);
         let (w, h) = (640u32, 360u32);
-        let temp_gif = opts
-            .output_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".fc_export_{}.gif", Uuid::new_v4().simple()));
+        let out_parent = match opts.output_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let temp_gif = out_parent.join(format!(".fc_export_{}.gif", Uuid::new_v4().simple()));
+        let mut temp_gif_guard = TempPathGuard::file(temp_gif.clone());
 
         let events = pkg.load_mouse_events().unwrap_or_default();
         let redactions = pkg.load_redactions().unwrap_or_default();
+        let cues = load_cues(pkg, project, timeline);
         let res = CompositorResources::build(&events, &pkg.root, &project.style);
         let all_times = collect_output_sample_times_us(timeline, fps);
-        let sample_times = &all_times[..all_times.len().min(90)];
-        let mut frame_src = PrimaryFrameSource::open(pkg, project, w, h, fps, Some(&ff));
+        let sample_times = match opts.max_gif_frames {
+            Some(cap) => &all_times[..all_times.len().min(cap.max(1))],
+            None => &all_times[..],
+        };
+        let (mut primary_src, mut ios_src, mut cam_src) =
+            open_sources(pkg, project, w, h, fps, &ff);
 
         let mut child = Command::new(&ff.ffmpeg)
             .args([
@@ -275,65 +282,42 @@ impl ExportService {
             .stdin
             .take()
             .ok_or_else(|| ExportError::InvalidOutputPath("failed to open ffmpeg stdin".into()))?;
+        let mut write_err: Option<std::io::Error> = None;
         for source_us in sample_times {
-            let src_img = frame_src.frame_at(*source_us);
+            let cue = SubtitleGenerator::active_cue(*source_us, &cues);
+            let is_ios = active_layout_at(*source_us, timeline) == Layout::IosShowcase;
+            let src_img = if is_ios {
+                ios_src.frame_at(*source_us).or_else(|| primary_src.frame_at(*source_us))
+            } else {
+                primary_src.frame_at(*source_us)
+            };
+            let cam_img = cam_src.frame_at(*source_us);
             let frame = FrameCompositor::render_frame(
-                w, h, *source_us, &project.style, timeline, src_img, None, &events,
-                &redactions, None, &res, false,
+                w, h, *source_us, &project.style, timeline, src_img, cam_img, &events,
+                &redactions, cue, &res, false,
             );
-            if stdin.write_all(frame.as_raw()).is_err() {
+            if let Err(err) = stdin.write_all(frame.as_raw()) {
+                write_err = Some(err);
                 break;
             }
         }
         drop(stdin);
         let out = child.wait_with_output()?;
         if !out.status.success() {
-            let _ = fs::remove_file(&temp_gif);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ExportError::Ffmpeg(FfmpegError::CommandFailed(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                if stderr.is_empty() {
+                    write_err.map(|e| e.to_string()).unwrap_or_else(|| out.status.to_string())
+                } else {
+                    stderr
+                },
             )));
         }
+        if let Some(err) = write_err {
+            return Err(ExportError::Io(err));
+        }
         rename_replacing(&temp_gif, &opts.output_path)?;
+        temp_gif_guard.disarm();
         Ok(receipt("gif", &opts.output_path, started, sample_times.len() as u64, Some("gif_palette".into()), None)?)
     }
-}
-
-fn receipt(
-    format: &str,
-    out_path: &Path,
-    started: Instant,
-    frame_count: u64,
-    encoder: Option<String>,
-    lufs_report: Option<NormalizationReport>,
-) -> std::io::Result<ExportMeasurement> {
-    let bytes = fs::metadata(out_path)?.len();
-    Ok(ExportMeasurement {
-        ok: true,
-        format: format.into(),
-        output_path: out_path.display().to_string(),
-        bytes,
-        elapsed_ms: started.elapsed().as_millis(),
-        frame_count,
-        encoder,
-        lufs_report,
-    })
-}
-
-fn collect_output_sample_times_us(timeline: &Timeline, fps: u32) -> Vec<i64> {
-    let step_us = (1_000_000i64 / fps.max(1) as i64).max(1);
-    let mut times = Vec::new();
-    for seg in &timeline.segments {
-        if seg.status != SegmentStatus::Keep || !seg.range().is_ordered() {
-            continue;
-        }
-        let mut t = seg.source_start_us;
-        while t < seg.source_end_us {
-            times.push(t);
-            t += step_us;
-        }
-    }
-    if times.is_empty() {
-        times.push(0);
-    }
-    times
 }

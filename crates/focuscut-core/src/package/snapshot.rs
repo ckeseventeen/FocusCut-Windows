@@ -1,10 +1,10 @@
 use crate::constants::AppConstants;
 use crate::edl::{EdlValidationError, EdlValidator};
-use crate::model::Timeline;
+use crate::model::{Timeline, Transcript};
 use crate::package::io::{ProjectPackage, ProjectPackageError};
 use chrono::Utc;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -26,11 +26,17 @@ pub enum SnapshotError {
     Json(#[from] serde_json::Error),
 }
 
+struct RedoEntry {
+    timeline_bytes: Vec<u8>,
+    transcript_bytes: Option<Vec<u8>>,
+}
+
 /// Atomic snapshot store backing undo/redo via `timeline.history/` (D5 + D8).
+/// Optional companion hidden `.transcript.json` sidecars keep transcript edits paired with timeline snapshots.
 pub struct TimelineSnapshotStore {
     pub package: ProjectPackage,
     pub retention_count: usize,
-    redo_stack: Mutex<Vec<Vec<u8>>>,
+    redo_stack: Mutex<Vec<RedoEntry>>,
 }
 
 impl TimelineSnapshotStore {
@@ -61,26 +67,57 @@ impl TimelineSnapshotStore {
     }
 
     pub fn commit(&self, candidate: &Timeline, source_duration_us: i64) -> Result<Vec<u8>, SnapshotError> {
+        self.commit_with_transcript(candidate, None, source_duration_us)
+    }
+
+    pub fn commit_with_transcript(
+        &self,
+        candidate: &Timeline,
+        next_transcript: Option<&Transcript>,
+        source_duration_us: i64,
+    ) -> Result<Vec<u8>, SnapshotError> {
         let encoded = serde_json::to_vec_pretty(candidate)?;
         let validation = EdlValidator::validate_bytes(&encoded, source_duration_us);
         if !validation.is_valid {
             return Err(SnapshotError::ValidationFailed(validation.errors));
         }
+        let next_tr_bytes = match next_transcript {
+            Some(tr) => Some(serde_json::to_vec_pretty(tr)?),
+            None => None,
+        };
 
         let mut redo = self.redo_stack.lock().unwrap_or_else(|e| e.into_inner());
         let tl_path = self.package.timeline_json();
+        let tr_path = self.package.transcript_json();
+        let prev_tr_bytes = if next_tr_bytes.is_some() && tr_path.exists() {
+            Some(fs::read(&tr_path)?)
+        } else {
+            None
+        };
+
         let created_snapshot = if tl_path.exists() {
             let prev_bytes = fs::read(&tl_path)?;
-            Some(self.write_snapshot_unlocked(&prev_bytes)?)
+            Some(self.write_snapshot_unlocked(&prev_bytes, prev_tr_bytes.as_deref())?)
         } else {
             None
         };
 
         if let Err(err) = self.package.write_atomically(&encoded, &tl_path) {
             if let Some(snap) = created_snapshot {
-                let _ = fs::remove_file(snap);
+                remove_snapshot_pair(&snap);
             }
             return Err(err.into());
+        }
+        if let Some(tr_bytes) = &next_tr_bytes {
+            if let Err(err) = self.package.write_atomically(tr_bytes, &tr_path) {
+                if let Some(snap) = created_snapshot {
+                    if let Ok(orig) = fs::read(&snap) {
+                        let _ = self.package.write_atomically(&orig, &tl_path);
+                    }
+                    remove_snapshot_pair(&snap);
+                }
+                return Err(err.into());
+            }
         }
 
         if created_snapshot.is_some() {
@@ -103,30 +140,60 @@ impl TimelineSnapshotStore {
         let restored_bytes = fs::read(&latest)?;
         let decoded: Timeline = serde_json::from_slice(&restored_bytes)?;
 
+        let tr_sidecar = transcript_sidecar_path(&latest);
+        let tr_path = self.package.transcript_json();
+        let redo_tr_bytes = if tr_sidecar.exists() {
+            let cur_tr = if tr_path.exists() {
+                Some(fs::read(&tr_path)?)
+            } else {
+                None
+            };
+            let prev_tr = fs::read(&tr_sidecar)?;
+            self.package.write_atomically(&prev_tr, &tr_path)?;
+            cur_tr
+        } else {
+            None
+        };
+
         self.package.write_atomically(&restored_bytes, &tl_path)?;
-        fs::remove_file(&latest)?;
-        redo.push(current_bytes);
+        remove_snapshot_pair(&latest);
+        redo.push(RedoEntry {
+            timeline_bytes: current_bytes,
+            transcript_bytes: redo_tr_bytes,
+        });
         Ok((restored_bytes, decoded))
     }
 
     pub fn redo(&self) -> Result<(Vec<u8>, Timeline), SnapshotError> {
         let mut redo = self.redo_stack.lock().unwrap_or_else(|e| e.into_inner());
-        let next_bytes = redo.last().ok_or(SnapshotError::NothingToRedo)?.clone();
+        let next = redo.last().ok_or(SnapshotError::NothingToRedo)?;
+        let next_bytes = next.timeline_bytes.clone();
+        let next_tr_bytes = next.transcript_bytes.clone();
         let decoded: Timeline = serde_json::from_slice(&next_bytes)?;
 
         let tl_path = self.package.timeline_json();
+        let tr_path = self.package.transcript_json();
+        let prev_tr_bytes = if next_tr_bytes.is_some() && tr_path.exists() {
+            Some(fs::read(&tr_path)?)
+        } else {
+            None
+        };
+
         let created_snapshot = if tl_path.exists() {
             let current_bytes = fs::read(&tl_path)?;
-            Some(self.write_snapshot_unlocked(&current_bytes)?)
+            Some(self.write_snapshot_unlocked(&current_bytes, prev_tr_bytes.as_deref())?)
         } else {
             None
         };
 
         if let Err(err) = self.package.write_atomically(&next_bytes, &tl_path) {
             if let Some(snap) = created_snapshot {
-                let _ = fs::remove_file(snap);
+                remove_snapshot_pair(&snap);
             }
             return Err(err.into());
+        }
+        if let Some(tr_bytes) = &next_tr_bytes {
+            self.package.write_atomically(tr_bytes, &tr_path)?;
         }
 
         if created_snapshot.is_some() {
@@ -157,7 +224,11 @@ impl TimelineSnapshotStore {
         Ok(items)
     }
 
-    fn write_snapshot_unlocked(&self, bytes: &[u8]) -> Result<PathBuf, SnapshotError> {
+    fn write_snapshot_unlocked(
+        &self,
+        bytes: &[u8],
+        transcript_bytes: Option<&[u8]>,
+    ) -> Result<PathBuf, SnapshotError> {
         let dir = self.package.history_dir();
         fs::create_dir_all(&dir)?;
         let existing = self.list_unlocked()?;
@@ -170,6 +241,9 @@ impl TimelineSnapshotStore {
         let ts_ms = Utc::now().timestamp_millis();
         let dest = dir.join(format!("{next_seq:06}_{ts_ms}.json"));
         self.package.write_atomically(bytes, &dest)?;
+        if let Some(tr) = transcript_bytes {
+            self.package.write_atomically(tr, &transcript_sidecar_path(&dest))?;
+        }
         Ok(dest)
     }
 
@@ -178,10 +252,27 @@ impl TimelineSnapshotStore {
         if items.len() > self.retention_count {
             let overflow = items.len() - self.retention_count;
             for stale in &items[..overflow] {
-                fs::remove_file(stale)?;
+                remove_snapshot_pair(stale);
             }
         }
         Ok(())
+    }
+}
+
+fn transcript_sidecar_path(snapshot_path: &Path) -> PathBuf {
+    let dir = snapshot_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = snapshot_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "snap".into());
+    dir.join(format!(".{stem}.transcript.json"))
+}
+
+fn remove_snapshot_pair(snapshot_path: &Path) {
+    let _ = fs::remove_file(snapshot_path);
+    let sidecar = transcript_sidecar_path(snapshot_path);
+    if sidecar.exists() {
+        let _ = fs::remove_file(sidecar);
     }
 }
 

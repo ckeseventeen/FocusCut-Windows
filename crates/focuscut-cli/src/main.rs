@@ -217,7 +217,7 @@ async fn main() -> ExitCode {
             commands_pipeline::rough_cut(&project, offline, fillers, script, model, endpoint, &account).await
         }
         Commands::Export { project, format, preset, out, measure, normalize_loudness } => {
-            commands_pipeline::export(&project, &format, &preset, &out, measure, normalize_loudness)
+            commands_media::export(&project, &format, &preset, &out, measure, normalize_loudness)
         }
         Commands::Context { project, out } => commands_agent::context(&project, out.as_deref()),
         Commands::Plan { project, file, validate: _, submit, apply, apply_all } => {

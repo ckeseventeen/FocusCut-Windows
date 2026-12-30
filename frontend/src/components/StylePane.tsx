@@ -1,15 +1,20 @@
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Minus, Plus, RefreshCw, Image as ImageIcon } from "lucide-react";
-import type { EditorStatePayload, StyleConfig } from "../types";
+import { Image as ImageIcon, Minus, Plus, RefreshCw, Trash2 } from "lucide-react";
+import type { EditorStatePayload, RedactionRegion, StyleConfig } from "../types";
 import { trackRoleLabel, ZOOM_SCALE_PRESETS, ZOOM_SCALE_STEP } from "../utils";
+import { RedactionSection } from "./RedactionSection";
 
 interface Props {
   editor: EditorStatePayload;
+  playheadUs: number;
   selectedZoomId: string | null;
   onUpdateStyle: (next: StyleConfig) => void;
   onAdjustZoom: (id: string, delta: number) => void;
   onSetZoomScale: (id: string, scale: number) => void;
+  onDeleteZoom: (id: string) => void;
   onReclusterZooms: () => void;
+  onUpdateRedactions: (next: RedactionRegion[]) => void;
   onAttachTrack: (path: string, role: string) => void;
 }
 
@@ -26,17 +31,77 @@ const CORNERS = ["top_left", "top_right", "center_left", "center_right", "bottom
 
 export function StylePane({
   editor,
+  playheadUs,
   selectedZoomId,
   onUpdateStyle,
   onAdjustZoom,
   onSetZoomScale,
+  onDeleteZoom,
   onReclusterZooms,
+  onUpdateRedactions,
   onAttachTrack,
 }: Props) {
-  const st = editor.project.style;
-  const setField = <K extends keyof StyleConfig>(key: K, val: StyleConfig[K]) => {
-    onUpdateStyle({ ...st, [key]: val });
+  const [draft, setDraft] = useState<StyleConfig>(editor.project.style);
+  const debounceRef = useRef<number | null>(null);
+  const dirtyRef = useRef(false);
+  const draftRef = useRef<StyleConfig>(editor.project.style);
+  const onUpdateStyleRef = useRef(onUpdateStyle);
+  onUpdateStyleRef.current = onUpdateStyle;
+
+  // Sync incoming external changes (project switch, undo, attach wallpaper) only when not mid-drag.
+  useEffect(() => {
+    if (!dirtyRef.current) {
+      setDraft(editor.project.style);
+      draftRef.current = editor.project.style;
+    }
+  }, [editor.project.style, editor.projectPath]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) {
+        window.clearTimeout(debounceRef.current);
+      }
+    };
+  }, []);
+
+  const flushStyle = () => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    if (dirtyRef.current) {
+      dirtyRef.current = false;
+      onUpdateStyleRef.current(draftRef.current);
+    }
   };
+
+  const setFieldImmediate = <K extends keyof StyleConfig>(key: K, val: StyleConfig[K]) => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    const next = { ...draftRef.current, [key]: val };
+    draftRef.current = next;
+    dirtyRef.current = false;
+    setDraft(next);
+    onUpdateStyleRef.current(next);
+  };
+
+  const setFieldDebounced = <K extends keyof StyleConfig>(key: K, val: StyleConfig[K]) => {
+    const next = { ...draftRef.current, [key]: val };
+    draftRef.current = next;
+    dirtyRef.current = true;
+    setDraft(next);
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      dirtyRef.current = false;
+      onUpdateStyleRef.current(draftRef.current);
+    }, 150);
+  };
+
   const selectedZoom =
     editor.timeline.zooms.find((z) => z.id === selectedZoomId) ?? editor.timeline.zooms[0] ?? null;
 
@@ -58,14 +123,14 @@ export function StylePane({
           {WALLPAPERS.map((w) => (
             <div
               key={w.id}
-              className={`swatch${st.wallpaper === w.id ? " active" : ""}`}
+              className={`swatch${draft.wallpaper === w.id ? " active" : ""}`}
               style={{ background: w.bg }}
-              onClick={() => setField("wallpaper", w.id)}
+              onClick={() => setFieldImmediate("wallpaper", w.id)}
               title={w.id}
             />
           ))}
         </div>
-        <button onClick={() => pickFileAndAttach("wallpaper", ["png", "jpg", "jpeg", "webp"])}>
+        <button onClick={() => pickFileAndAttach("wallpaper", ["png", "jpg", "jpeg", "webp", "bmp"])}>
           <ImageIcon size={12} /> 选择自定义图片壁纸
         </button>
       </div>
@@ -88,6 +153,9 @@ export function StylePane({
                 <span className="mono">{selectedZoom.scale.toFixed(1)}×</span>
                 <button onClick={() => onAdjustZoom(selectedZoom.id, ZOOM_SCALE_STEP)}>
                   <Plus size={11} />
+                </button>
+                <button onClick={() => onDeleteZoom(selectedZoom.id)} title="删除该缩放块">
+                  <Trash2 size={11} />
                 </button>
               </div>
             </div>
@@ -112,18 +180,36 @@ export function StylePane({
       <div className="section-card">
         <span className="section-title">画面</span>
         <div className="field-group">
-          <span className="field-label">内边距：{st.paddingPx} px</span>
-          <input type="range" min={0} max={120} step={4} value={st.paddingPx} onChange={(e) => setField("paddingPx", Number(e.target.value))} />
+          <span className="field-label">内边距：{draft.paddingPx} px</span>
+          <input
+            type="range"
+            min={0}
+            max={120}
+            step={4}
+            value={draft.paddingPx}
+            onChange={(e) => setFieldDebounced("paddingPx", Number(e.target.value))}
+            onPointerUp={flushStyle}
+            onKeyUp={flushStyle}
+          />
         </div>
         <div className="field-group">
-          <span className="field-label">圆角：{st.cornerRadiusPx} px</span>
-          <input type="range" min={0} max={40} step={2} value={st.cornerRadiusPx} onChange={(e) => setField("cornerRadiusPx", Number(e.target.value))} />
+          <span className="field-label">圆角：{draft.cornerRadiusPx} px</span>
+          <input
+            type="range"
+            min={0}
+            max={40}
+            step={2}
+            value={draft.cornerRadiusPx}
+            onChange={(e) => setFieldDebounced("cornerRadiusPx", Number(e.target.value))}
+            onPointerUp={flushStyle}
+            onKeyUp={flushStyle}
+          />
         </div>
       </div>
 
       <div className="section-card">
         <span className="section-title">人像画中画</span>
-        <select value={st.portraitMode} onChange={(e) => setField("portraitMode", e.target.value)}>
+        <select value={draft.portraitMode} onChange={(e) => setFieldImmediate("portraitMode", e.target.value)}>
           <option value="off">关闭</option>
           <option value="original">原背景</option>
           <option value="blur_background">虚化背景</option>
@@ -133,8 +219,8 @@ export function StylePane({
           {(["circle", "rounded_rect", "rectangle"] as const).map((shape) => (
             <button
               key={shape}
-              className={st.portraitShape === shape ? "active" : ""}
-              onClick={() => setField("portraitShape", shape)}
+              className={draft.portraitShape === shape ? "active" : ""}
+              onClick={() => setFieldImmediate("portraitShape", shape)}
             >
               {shape === "circle" ? "圆形" : shape === "rounded_rect" ? "圆角" : "矩形"}
             </button>
@@ -144,8 +230,8 @@ export function StylePane({
           {CORNERS.map((c) => (
             <button
               key={c}
-              className={st.portraitCorner === c ? "active" : ""}
-              onClick={() => setField("portraitCorner", c)}
+              className={draft.portraitCorner === c ? "active" : ""}
+              onClick={() => setFieldImmediate("portraitCorner", c)}
               style={{ justifyContent: "center", padding: "4px 2px", fontSize: 10 }}
             >
               {c.replace("_", " ")}
@@ -153,12 +239,25 @@ export function StylePane({
           ))}
         </div>
         <div className="field-group">
-          <span className="field-label">大小：{Math.round(st.portraitScale * 100)}%</span>
-          <input type="range" min={0.15} max={0.6} step={0.02} value={st.portraitScale} onChange={(e) => setField("portraitScale", Number(e.target.value))} />
+          <span className="field-label">大小：{Math.round(draft.portraitScale * 100)}%</span>
+          <input
+            type="range"
+            min={0.15}
+            max={0.6}
+            step={0.02}
+            value={draft.portraitScale}
+            onChange={(e) => setFieldDebounced("portraitScale", Number(e.target.value))}
+            onPointerUp={flushStyle}
+            onKeyUp={flushStyle}
+          />
         </div>
         <label className="toggle-row">
           <span>水平镜像翻转</span>
-          <input type="checkbox" checked={st.portraitMirrored} onChange={(e) => setField("portraitMirrored", e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={draft.portraitMirrored}
+            onChange={(e) => setFieldImmediate("portraitMirrored", e.target.checked)}
+          />
         </label>
       </div>
 
@@ -166,15 +265,50 @@ export function StylePane({
         <span className="section-title">音频混音</span>
         <label className="toggle-row">
           <span>静音麦克风</span>
-          <input type="checkbox" checked={st.micMuted} onChange={(e) => setField("micMuted", e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={draft.micMuted}
+            onChange={(e) => setFieldImmediate("micMuted", e.target.checked)}
+          />
         </label>
-        <input type="range" min={0} max={1.5} step={0.05} value={st.micVolume} disabled={st.micMuted} onChange={(e) => setField("micVolume", Number(e.target.value))} />
+        <input
+          type="range"
+          min={0}
+          max={1.5}
+          step={0.05}
+          value={draft.micVolume}
+          disabled={draft.micMuted}
+          onChange={(e) => setFieldDebounced("micVolume", Number(e.target.value))}
+          onPointerUp={flushStyle}
+          onKeyUp={flushStyle}
+        />
         <label className="toggle-row">
           <span>静音系统 / 原声</span>
-          <input type="checkbox" checked={st.systemAudioMuted} onChange={(e) => setField("systemAudioMuted", e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={draft.systemAudioMuted}
+            onChange={(e) => setFieldImmediate("systemAudioMuted", e.target.checked)}
+          />
         </label>
-        <input type="range" min={0} max={1.5} step={0.05} value={st.systemAudioVolume} disabled={st.systemAudioMuted} onChange={(e) => setField("systemAudioVolume", Number(e.target.value))} />
+        <input
+          type="range"
+          min={0}
+          max={1.5}
+          step={0.05}
+          value={draft.systemAudioVolume}
+          disabled={draft.systemAudioMuted}
+          onChange={(e) => setFieldDebounced("systemAudioVolume", Number(e.target.value))}
+          onPointerUp={flushStyle}
+          onKeyUp={flushStyle}
+        />
       </div>
+
+      <RedactionSection
+        redactions={editor.redactions}
+        playheadUs={playheadUs}
+        sourceDurationUs={editor.project.sourceDurationUs}
+        onUpdateRedactions={onUpdateRedactions}
+      />
 
       <div className="section-card">
         <span className="section-title">交互增强</span>
@@ -191,7 +325,11 @@ export function StylePane({
         ).map(([k, label]) => (
           <label className="toggle-row" key={k}>
             <span>{label}</span>
-            <input type="checkbox" checked={Boolean(st[k])} onChange={(e) => setField(k, e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={Boolean(draft[k])}
+              onChange={(e) => setFieldImmediate(k, e.target.checked)}
+            />
           </label>
         ))}
       </div>
@@ -208,7 +346,7 @@ export function StylePane({
         ))}
         <div className="toolbar-wrap">
           <button onClick={() => pickFileAndAttach("camera", ["mp4", "mov", "mkv", "webm"])}>添摄像头</button>
-          <button onClick={() => pickFileAndAttach("ios_screen", ["mp4", "mov", "png", "jpg"])}>添手机画面</button>
+          <button onClick={() => pickFileAndAttach("ios_screen", ["mp4", "mov", "png", "jpg", "bmp"])}>添手机画面</button>
           <button onClick={() => pickFileAndAttach("microphone", ["wav", "mp3", "m4a", "aac"])}>添录音</button>
         </div>
       </div>

@@ -1,17 +1,32 @@
 use crate::compositor_draw::{
-    blit_rounded, draw_cursor_arrow, draw_keystroke_pill, draw_ripple, draw_soft_shadow,
-    draw_subtitle_backing,
+    blit_rounded, draw_cursor_arrow, draw_dynamic_island, draw_ios_bezel, draw_keystroke_pill,
+    draw_ripple, draw_soft_shadow, draw_subtitle_backing,
 };
+use crate::compositor_fx::{apply_redaction, build_placeholder_desktop, build_wallpaper};
 use focuscut_core::constants::AppConstants;
-use focuscut_core::model::{MouseEvent, RedactionRegion, RedactionStyle, Style, Timeline};
+use focuscut_core::model::{Layout, MouseEvent, RedactionRegion, Style, Timeline};
 use focuscut_core::subtitles::SubtitleCue;
 use focuscut_core::zoom::{CursorSample, CursorSmoother, ZoomEvaluator};
 use image::{imageops, Rgba, RgbaImage};
 use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Clone, PartialEq, Eq)]
+struct BackdropKey {
+    out_w: u32,
+    out_h: u32,
+    off_x: i64,
+    off_y: i64,
+    inner_w: u32,
+    inner_h: u32,
+    radius: u32,
+    ios_bezel: bool,
+}
 
 pub struct CompositorResources {
     pub custom_wallpaper: Option<RgbaImage>,
     pub smoothed_cursor: Vec<CursorSample>,
+    backdrop_cache: Mutex<Option<(BackdropKey, RgbaImage)>>,
 }
 
 impl CompositorResources {
@@ -28,8 +43,70 @@ impl CompositorResources {
         Self {
             custom_wallpaper,
             smoothed_cursor: CursorSmoother::smoothed_samples(events),
+            backdrop_cache: Mutex::new(None),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_build_backdrop(
+        &self,
+        out_w: u32,
+        out_h: u32,
+        off_x: i64,
+        off_y: i64,
+        inner_w: u32,
+        inner_h: u32,
+        radius: u32,
+        ios_bezel: bool,
+        wallpaper: &str,
+        sf: f64,
+    ) -> RgbaImage {
+        let key = BackdropKey {
+            out_w,
+            out_h,
+            off_x,
+            off_y,
+            inner_w,
+            inner_h,
+            radius,
+            ios_bezel,
+        };
+        if let Ok(guard) = self.backdrop_cache.lock() {
+            if let Some((cached_key, img)) = guard.as_ref() {
+                if *cached_key == key {
+                    return img.clone();
+                }
+            }
+        }
+        let mut bg = build_wallpaper(out_w, out_h, wallpaper, self.custom_wallpaper.as_ref());
+        if ios_bezel {
+            let pad = (10.0 * sf).round().max(4.0) as i64;
+            draw_soft_shadow(
+                &mut bg,
+                off_x - pad,
+                off_y - pad,
+                inner_w + (pad * 2) as u32,
+                inner_h + (pad * 2) as u32,
+                radius + pad as u32,
+            );
+            draw_ios_bezel(&mut bg, off_x, off_y, inner_w, inner_h, radius, sf);
+        } else {
+            draw_soft_shadow(&mut bg, off_x, off_y, inner_w, inner_h, radius);
+        }
+        if let Ok(mut guard) = self.backdrop_cache.lock() {
+            *guard = Some((key, bg.clone()));
+        }
+        bg
+    }
+}
+
+pub fn active_layout_at(source_us: i64, timeline: &Timeline) -> Layout {
+    timeline
+        .segments
+        .iter()
+        .find(|s| s.range().contains_us(source_us))
+        .and_then(|s| s.layout)
+        .unwrap_or(Layout::MacWithPip)
 }
 
 pub struct FrameCompositor;
@@ -50,17 +127,47 @@ impl FrameCompositor {
         res: &CompositorResources,
         disable_zoom: bool,
     ) -> RgbaImage {
-        let mut canvas =
-            build_wallpaper(out_w, out_h, &style.wallpaper, res.custom_wallpaper.as_ref());
-
         let scale_factor = (out_h as f64 / 1080.0).max(0.25);
         let pad = (style.padding_px.max(0) as f64 * scale_factor).round() as u32;
         let max_pad_x = (out_w / 4).min(pad);
         let max_pad_y = (out_h / 4).min(pad);
-        let inner_w = out_w.saturating_sub(max_pad_x * 2).max(16);
-        let inner_h = out_h.saturating_sub(max_pad_y * 2).max(16);
+        let is_ios = active_layout_at(source_us, timeline) == Layout::IosShowcase;
+        let show_ios_bezel = is_ios && style.ios_bezel_enabled;
+
+        let (inner_w, inner_h) = if is_ios {
+            let ih = out_h.saturating_sub(max_pad_y * 2).max(64);
+            let iw = ((ih as f64 * 9.0 / 19.5).round() as u32)
+                .clamp(36, out_w.saturating_sub(max_pad_x * 2).max(36));
+            (iw, ih)
+        } else {
+            (
+                out_w.saturating_sub(max_pad_x * 2).max(16),
+                out_h.saturating_sub(max_pad_y * 2).max(16),
+            )
+        };
+        let off_x = ((out_w - inner_w) / 2) as i64;
+        let off_y = ((out_h - inner_h) / 2) as i64;
+        let radius = if show_ios_bezel {
+            (inner_w / 9).max(12)
+        } else {
+            (style.corner_radius_px.max(0) as f64 * scale_factor).round() as u32
+        };
+
+        let mut canvas = res.get_or_build_backdrop(
+            out_w,
+            out_h,
+            off_x,
+            off_y,
+            inner_w,
+            inner_h,
+            radius,
+            show_ios_bezel,
+            &style.wallpaper,
+            scale_factor,
+        );
 
         let mut content = match screen_frame {
+            Some(src) if src.width() == inner_w && src.height() == inner_h => src.clone(),
             Some(src) => imageops::resize(src, inner_w, inner_h, imageops::FilterType::Triangle),
             None => build_placeholder_desktop(inner_w, inner_h),
         };
@@ -71,18 +178,8 @@ impl FrameCompositor {
             }
         }
 
-        let zoom = if disable_zoom {
-            focuscut_core::zoom::EvaluatedZoom {
-                scale: 1.0,
-                target: focuscut_core::model::TargetPoint { x: 0.5, y: 0.5 },
-            }
-        } else {
-            ZoomEvaluator::evaluate(source_us, &timeline.zooms)
-        };
-        if zoom.scale > 1.001 {
-            content = apply_zoom(&content, zoom.scale, zoom.target.x, zoom.target.y);
-        }
-
+        // Draw cursor and click ripple in source coordinates BEFORE zoom crop so they stay locked to UI targets.
+        let mut active_keystroke: Option<String> = None;
         if style.cursor_enabled || style.click_effect_enabled || style.keystroke_overlay_enabled {
             if let Some(cs) = CursorSmoother::state(
                 source_us,
@@ -100,17 +197,28 @@ impl FrameCompositor {
                 if style.cursor_enabled && cs.opacity > 0.02 {
                     draw_cursor_arrow(&mut content, px, py, cs.opacity, scale_factor);
                 }
-                if style.keystroke_overlay_enabled && cs.active_keystroke.is_some() {
-                    draw_keystroke_pill(&mut content, scale_factor);
+                if style.keystroke_overlay_enabled {
+                    active_keystroke = cs.active_keystroke;
                 }
             }
         }
 
-        let radius = (style.corner_radius_px.max(0) as f64 * scale_factor).round() as u32;
-        let off_x = ((out_w - inner_w) / 2) as i64;
-        let off_y = ((out_h - inner_h) / 2) as i64;
-        draw_soft_shadow(&mut canvas, off_x, off_y, inner_w, inner_h, radius);
+        let zoom = if disable_zoom {
+            focuscut_core::zoom::EvaluatedZoom {
+                scale: 1.0,
+                target: focuscut_core::model::TargetPoint { x: 0.5, y: 0.5 },
+            }
+        } else {
+            ZoomEvaluator::evaluate(source_us, &timeline.zooms)
+        };
+        if zoom.scale > 1.001 {
+            content = apply_zoom(&content, zoom.scale, zoom.target.x, zoom.target.y);
+        }
+
         blit_rounded(&mut canvas, &content, off_x, off_y, radius);
+        if show_ios_bezel {
+            draw_dynamic_island(&mut canvas, off_x, off_y, inner_w, inner_h, scale_factor);
+        }
 
         if style.portrait_mode != "off" {
             let mut pip_scale = style
@@ -123,134 +231,17 @@ impl FrameCompositor {
             draw_portrait_pip(&mut canvas, style, pip_scale, camera_frame);
         }
 
-        if style.subtitles_burn_enabled && active_subtitle.is_some() {
-            draw_subtitle_backing(&mut canvas, scale_factor);
+        if let Some(combo) = active_keystroke.as_deref() {
+            draw_keystroke_pill(&mut canvas, combo, scale_factor);
+        }
+
+        if style.subtitles_burn_enabled {
+            if let Some(cue) = active_subtitle {
+                draw_subtitle_backing(&mut canvas, &cue.text, scale_factor);
+            }
         }
 
         canvas
-    }
-}
-
-fn build_wallpaper(w: u32, h: u32, name: &str, custom: Option<&RgbaImage>) -> RgbaImage {
-    if let Some(img) = custom {
-        return imageops::resize(img, w, h, imageops::FilterType::Triangle);
-    }
-    let (c0, c1) = match name {
-        "gradient_sunset" => ([255.0, 120.0, 90.0], [110.0, 48.0, 130.0]),
-        "gradient_ocean" => ([20.0, 90.0, 150.0], [18.0, 180.0, 165.0]),
-        "gradient_forest" => ([22.0, 62.0, 48.0], [64.0, 130.0, 92.0]),
-        "solid_dark" => ([24.0, 26.0, 32.0], [24.0, 26.0, 32.0]),
-        "solid_light" => ([236.0, 240.0, 246.0], [225.0, 231.0, 240.0]),
-        _ => ([18.0, 24.0, 48.0], [52.0, 36.0, 92.0]),
-    };
-    let mut img = RgbaImage::new(w, h);
-    let wf = w.max(1) as f64;
-    let hf = h.max(1) as f64;
-    for y in 0..h {
-        let vy = y as f64 / hf;
-        for x in 0..w {
-            let t = ((x as f64 / wf) * 0.65 + vy * 0.35).clamp(0.0, 1.0);
-            img.put_pixel(
-                x,
-                y,
-                Rgba([
-                    (c0[0] + (c1[0] - c0[0]) * t) as u8,
-                    (c0[1] + (c1[1] - c0[1]) * t) as u8,
-                    (c0[2] + (c1[2] - c0[2]) * t) as u8,
-                    255,
-                ]),
-            );
-        }
-    }
-    img
-}
-
-fn build_placeholder_desktop(w: u32, h: u32) -> RgbaImage {
-    let mut img = RgbaImage::from_pixel(w, h, Rgba([28, 32, 42, 255]));
-    let bar_h = (h / 18).clamp(18, 42);
-    for y in 0..bar_h.min(h) {
-        for x in 0..w {
-            img.put_pixel(x, y, Rgba([40, 46, 60, 255]));
-        }
-    }
-    let panel_x = (w / 10).min(w);
-    let panel_y = (h / 6).min(h);
-    let panel_w = (w * 4 / 5).min(w - panel_x);
-    let panel_h = (h * 2 / 3).min(h - panel_y);
-    for y in panel_y..panel_y + panel_h {
-        for x in panel_x..panel_x + panel_w {
-            img.put_pixel(x, y, Rgba([20, 23, 30, 255]));
-        }
-    }
-    let line_h = (panel_h / 26).max(3);
-    for row in 0..10 {
-        let ly = panel_y + line_h * 2 + row * line_h * 2;
-        let lw = ((panel_w * ((row * 37 + 45) % 60 + 25)) / 100).min(panel_w - 20);
-        if ly + line_h >= panel_y + panel_h {
-            break;
-        }
-        let col = if row % 3 == 0 {
-            Rgba([88, 166, 255, 255])
-        } else if row % 3 == 1 {
-            Rgba([139, 233, 180, 255])
-        } else {
-            Rgba([198, 206, 224, 255])
-        };
-        for y in ly..ly + line_h {
-            for x in (panel_x + 16)..(panel_x + 16 + lw) {
-                if x < w && y < h {
-                    img.put_pixel(x, y, col);
-                }
-            }
-        }
-    }
-    img
-}
-
-fn apply_redaction(img: &mut RgbaImage, r: &RedactionRegion) {
-    let x0 = (r.x * img.width() as f64).round().clamp(0.0, img.width() as f64) as u32;
-    let y0 = (r.y * img.height() as f64).round().clamp(0.0, img.height() as f64) as u32;
-    let x1 = (x0 + (r.width * img.width() as f64).round() as u32).min(img.width());
-    let y1 = (y0 + (r.height * img.height() as f64).round() as u32).min(img.height());
-    match r.style {
-        RedactionStyle::Solid => {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    img.put_pixel(x, y, Rgba([16, 18, 22, 255]));
-                }
-            }
-        }
-        RedactionStyle::Mosaic | RedactionStyle::Blur => {
-            let block = if r.style == RedactionStyle::Mosaic { 12u32 } else { 6u32 };
-            let mut by = y0;
-            while by < y1 {
-                let mut bx = x0;
-                while bx < x1 {
-                    let ex = (bx + block).min(x1);
-                    let ey = (by + block).min(y1);
-                    let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
-                    for y in by..ey {
-                        for x in bx..ex {
-                            let p = img.get_pixel(x, y);
-                            sr += p[0] as u64;
-                            sg += p[1] as u64;
-                            sb += p[2] as u64;
-                            cnt += 1;
-                        }
-                    }
-                    if cnt > 0 {
-                        let col = Rgba([(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8, 255]);
-                        for y in by..ey {
-                            for x in bx..ex {
-                                img.put_pixel(x, y, col);
-                            }
-                        }
-                    }
-                    bx = ex;
-                }
-                by = (by + block).min(y1);
-            }
-        }
     }
 }
 

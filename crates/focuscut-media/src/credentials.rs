@@ -7,7 +7,8 @@ pub enum SecretStoreError {
     Platform(String),
 }
 
-/// Windows Credential Manager on Windows; env-var fallback (`FOCUSCUT_LLM_API_KEY`) on Linux CI.
+/// Windows Credential Manager on Windows (checked before env-var fallback);
+/// env-var fallback (`FOCUSCUT_LLM_API_KEY`) on Linux CI or when no Credential Manager entry exists.
 /// Never stores plaintext API keys inside `.focuscut` packages or repositories (D11).
 pub struct SecretStore;
 
@@ -31,18 +32,27 @@ impl SecretStore {
     }
 
     pub fn load(account: &str) -> Result<Option<String>, SecretStoreError> {
-        if let Ok(val) = std::env::var("FOCUSCUT_LLM_API_KEY") {
-            if !val.trim().is_empty() && account == "default" {
-                return Ok(Some(val));
-            }
-        }
         #[cfg(windows)]
         {
-            win32::read_credential(&Self::target_name(account))
+            if let Some(secret) = win32::read_credential(&Self::target_name(account))? {
+                if !secret.trim().is_empty() {
+                    return Ok(Some(secret));
+                }
+            }
+            if let Ok(val) = std::env::var("FOCUSCUT_LLM_API_KEY") {
+                if !val.trim().is_empty() && account == "default" {
+                    return Ok(Some(val));
+                }
+            }
+            Ok(None)
         }
         #[cfg(not(windows))]
         {
-            let _ = account;
+            if let Ok(val) = std::env::var("FOCUSCUT_LLM_API_KEY") {
+                if !val.trim().is_empty() && account == "default" {
+                    return Ok(Some(val));
+                }
+            }
             Ok(None)
         }
     }
@@ -65,19 +75,27 @@ mod win32 {
     use super::SecretStoreError;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
         CRED_TYPE_GENERIC,
     };
+
+    const CRED_MAX_BLOB_BYTES: usize = 2560;
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
     pub fn write_credential(target: &str, user: &str, secret: &str) -> Result<(), SecretStoreError> {
+        let blob = secret.as_bytes();
+        if blob.len() > CRED_MAX_BLOB_BYTES {
+            return Err(SecretStoreError::Platform(format!(
+                "credential exceeds Windows {CRED_MAX_BLOB_BYTES}-byte limit"
+            )));
+        }
         let mut target_w = to_wide(target);
         let mut user_w = to_wide(user);
-        let blob = secret.as_bytes();
         let cred = CREDENTIALW {
             Flags: 0,
             Type: CRED_TYPE_GENERIC,
@@ -94,7 +112,8 @@ mod win32 {
         };
         let ok = unsafe { CredWriteW(&cred, 0) };
         if ok == 0 {
-            Err(SecretStoreError::Platform("CredWriteW failed".into()))
+            let err = unsafe { GetLastError() };
+            Err(SecretStoreError::Platform(format!("CredWriteW failed (Win32 error {err})")))
         } else {
             Ok(())
         }
@@ -109,8 +128,15 @@ mod win32 {
         }
         let result = unsafe {
             let cred = &*ptr;
-            let slice = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            String::from_utf8(slice.to_vec()).ok()
+            if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                Some(String::new())
+            } else {
+                let slice = std::slice::from_raw_parts(
+                    cred.CredentialBlob,
+                    cred.CredentialBlobSize as usize,
+                );
+                String::from_utf8(slice.to_vec()).ok()
+            }
         };
         unsafe { CredFree(ptr as *const core::ffi::c_void) };
         Ok(result)

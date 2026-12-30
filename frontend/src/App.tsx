@@ -7,6 +7,7 @@ import type { EditorStatePayload } from "./types";
 export default function App() {
   const [editor, setEditor] = useState<EditorStatePayload | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsVersion, setSettingsVersion] = useState(0);
 
   return (
     <>
@@ -19,11 +20,17 @@ export default function App() {
         />
       ) : (
         <ProjectListView
+          refreshKey={settingsVersion}
           onOpened={setEditor}
           onOpenSettings={() => setShowSettings(true)}
         />
       )}
-      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+      {showSettings && (
+        <SettingsModal
+          onSaved={() => setSettingsVersion((v) => v + 1)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
     </>
   );
 }

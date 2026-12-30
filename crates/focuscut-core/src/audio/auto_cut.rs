@@ -117,4 +117,144 @@ impl AutoSilenceCutter {
             zooms: Vec::new(),
         }
     }
+
+    pub fn apply_to_timeline(
+        base: &Timeline,
+        source_duration_us: i64,
+        silences: &[Silence],
+        words: &[Word],
+        min_cut_silence_us: i64,
+        breath_us: i64,
+        default_layout: Layout,
+    ) -> Timeline {
+        if source_duration_us <= 0 {
+            return base.clone();
+        }
+        let silence_tl = Self::build_timeline(
+            source_duration_us,
+            silences,
+            words,
+            min_cut_silence_us,
+            breath_us,
+            default_layout,
+        );
+        let mut cuts: Vec<(TimeRange, String)> = base
+            .segments
+            .iter()
+            .filter(|s| s.status == crate::model::SegmentStatus::Cut && s.range().is_ordered())
+            .map(|s| (s.range(), s.reason.clone().unwrap_or_else(|| "已删除".into())))
+            .collect();
+        for seg in silence_tl.segments {
+            if seg.status == crate::model::SegmentStatus::Cut && seg.range().is_ordered() {
+                cuts.push((seg.range(), seg.reason.unwrap_or_else(|| "自动删减静音".into())));
+            }
+        }
+        cuts.sort_by_key(|(r, _)| r.start_us);
+        let mut merged: Vec<(TimeRange, String)> = Vec::new();
+        for (r, reason) in cuts {
+            let s = r.start_us.clamp(0, source_duration_us);
+            let e = r.end_us.clamp(s, source_duration_us);
+            if s >= e {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if s <= last.0.end_us {
+                    last.0.end_us = last.0.end_us.max(e);
+                    continue;
+                }
+            }
+            merged.push((TimeRange::new(s, e), reason));
+        }
+        let base_keeps: Vec<Segment> = base
+            .segments
+            .iter()
+            .filter(|s| s.status == crate::model::SegmentStatus::Keep && s.range().is_ordered())
+            .cloned()
+            .collect();
+        let segments = build_merged_segments(&merged, &base_keeps, source_duration_us, default_layout);
+        let keep_ranges: Vec<TimeRange> = segments
+            .iter()
+            .filter(|s| s.status == crate::model::SegmentStatus::Keep)
+            .map(Segment::range)
+            .collect();
+        let zooms = base
+            .zooms
+            .iter()
+            .filter(|z| keep_ranges.iter().any(|r| r.contains_range(z.range())))
+            .cloned()
+            .collect();
+        let candidate = Timeline {
+            schema_version: AppConstants::SCHEMA_VERSION,
+            segments,
+            zooms,
+        };
+        if crate::edl::EdlValidator::validate_timeline(&candidate, source_duration_us).is_valid {
+            candidate
+        } else {
+            base.clone()
+        }
+    }
+}
+
+fn build_merged_segments(
+    cuts: &[(TimeRange, String)],
+    base_keeps: &[Segment],
+    source_duration_us: i64,
+    default_layout: Layout,
+) -> Vec<Segment> {
+    let mut sorted_keeps = base_keeps.to_vec();
+    sorted_keeps.sort_by_key(|s| s.source_start_us);
+    let mut segments = Vec::new();
+    let mut cursor = 0i64;
+    let mut seq = 1usize;
+    let mut next_id = || {
+        let id = format!("seg_{seq:04}");
+        seq += 1;
+        id
+    };
+    let push_keep = |rs: i64, re: i64, segs: &mut Vec<Segment>, nid: &mut dyn FnMut() -> String| {
+        let mut sub = rs;
+        for b in &sorted_keeps {
+            if b.source_end_us <= sub || b.source_start_us >= re {
+                continue;
+            }
+            let os = sub.max(b.source_start_us);
+            let oe = re.min(b.source_end_us);
+            if os > sub {
+                segs.push(Segment::keep(nid(), sub, os, default_layout, Some("保留片段".into())));
+            }
+            if os < oe {
+                let mut k = Segment::keep(
+                    nid(),
+                    os,
+                    oe,
+                    b.layout.unwrap_or(default_layout),
+                    Some(b.reason.clone().unwrap_or_else(|| "保留片段".into())),
+                );
+                k.audio_fade_us = b.audio_fade_us.or(Some(AppConstants::AUDIO_CROSSFADE_US));
+                segs.push(k);
+                sub = oe;
+            }
+        }
+        if sub < re {
+            let reason = if segs.is_empty() { "完整片段" } else { "保留片段" };
+            segs.push(Segment::keep(nid(), sub, re, default_layout, Some(reason.into())));
+        }
+    };
+    for (r, reason) in cuts {
+        let s = r.start_us.clamp(cursor, source_duration_us);
+        let e = r.end_us.clamp(s, source_duration_us);
+        if s >= e {
+            continue;
+        }
+        if s > cursor {
+            push_keep(cursor, s, &mut segments, &mut next_id);
+        }
+        segments.push(Segment::cut(next_id(), s, e, Some(reason.clone())));
+        cursor = e;
+    }
+    if cursor < source_duration_us {
+        push_keep(cursor, source_duration_us, &mut segments, &mut next_id);
+    }
+    segments
 }

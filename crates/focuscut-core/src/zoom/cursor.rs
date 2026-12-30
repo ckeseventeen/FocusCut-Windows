@@ -94,28 +94,12 @@ impl CursorSmoother {
                 &owned
             }
         };
-        if samples.is_empty() {
-            return None;
-        }
-        let (cx, cy) = interpolate(at_us, samples);
-
-        let mut ripple = None;
-        for ev in events {
-            if ev.event_type == MouseEventType::LeftDown {
-                let elapsed = at_us - ev.t_us;
-                if elapsed >= 0 && elapsed <= AppConstants::CURSOR_CLICK_RIPPLE_DURATION_US {
-                    ripple = Some(elapsed as f64 / AppConstants::CURSOR_CLICK_RIPPLE_DURATION_US as f64);
-                }
-            }
-        }
-
         let mut keystroke = None;
         let mut latest_key_t = -1i64;
         for ev in events {
             if ev.event_type == MouseEventType::KeyDown {
                 let elapsed = at_us - ev.t_us;
-                if elapsed >= 0
-                    && elapsed <= AppConstants::KEYSTROKE_DISPLAY_DURATION_US
+                if (0..=AppConstants::KEYSTROKE_DISPLAY_DURATION_US).contains(&elapsed)
                     && ev.t_us >= latest_key_t
                 {
                     if let Some(combo) = &ev.key_combo {
@@ -124,6 +108,27 @@ impl CursorSmoother {
                             keystroke = Some(combo.clone());
                         }
                     }
+                }
+            }
+        }
+
+        if samples.is_empty() {
+            return keystroke.map(|active_keystroke| CursorState {
+                x: 0.5,
+                y: 0.5,
+                click_ripple_progress: None,
+                active_keystroke: Some(active_keystroke),
+                opacity: 0.0,
+            });
+        }
+        let (cx, cy) = interpolate(at_us, samples);
+
+        let mut ripple = None;
+        for ev in events {
+            if ev.event_type == MouseEventType::LeftDown {
+                let elapsed = at_us - ev.t_us;
+                if (0..=AppConstants::CURSOR_CLICK_RIPPLE_DURATION_US).contains(&elapsed) {
+                    ripple = Some(elapsed as f64 / AppConstants::CURSOR_CLICK_RIPPLE_DURATION_US as f64);
                 }
             }
         }

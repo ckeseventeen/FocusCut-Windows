@@ -80,9 +80,13 @@ impl ProjectAuditor {
         };
 
         if let Some(mic) = project.tracks.iter().find(|t| t.track_type == TrackType::Microphone) {
-            if mic.file.to_lowercase().ends_with(".wav") && pkg.track_path(mic).exists() {
+            if mic.file.to_ascii_lowercase().ends_with(".wav") && pkg.track_path(mic).exists() {
                 if let Ok(wave) = pkg.load_wave(mic) {
-                    let report = AudioMeasurement::measure_splices(&timeline, &wave);
+                    let report = AudioMeasurement::measure_splices_with_offset(
+                        &timeline,
+                        &wave,
+                        mic.start_offset_us,
+                    );
                     for c in report.cuts {
                         if !c.within_limit {
                             findings.push(AuditFinding {

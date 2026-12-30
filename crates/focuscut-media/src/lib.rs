@@ -1,12 +1,14 @@
 pub mod audit_render;
 pub mod compositor;
 mod compositor_draw;
+mod compositor_fx;
 pub mod credentials;
 pub mod export;
 mod export_audio;
 pub mod ffmpeg;
 pub mod import;
 pub mod llm_client;
+mod text_render;
 pub mod video_decoder;
 
 pub use audit_render::{FrameAuditResult, FrameAuditRenderer, StoryboardResult};

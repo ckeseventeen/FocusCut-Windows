@@ -7,14 +7,15 @@ TMP_DIR="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
-echo "==> 1/5 Cargo workspace unit & integration tests"
+echo "==> 1/6 Cargo clippy & unit/integration tests"
+cargo clippy --all-targets -- -D warnings
 cargo test
 
-echo "==> 2/5 Build focuscut-cli (release)"
+echo "==> 2/6 Build focuscut-cli (release)"
 cargo build --release -p focuscut-cli
 CLI=(./target/release/focuscut-cli)
 
-echo "==> 3/5 CLI 18-subcommand contract checks"
+echo "==> 3/6 CLI 18-subcommand contract checks"
 HELP="$("${CLI[@]}" --help)"
 for cmd in make-sample inspect validate measure-sync measure-cuts transcribe rough-cut export context plan audit subtitles chapters idle frame storyboard cut-preview declare-click; do
   if ! grep -q -- "$cmd" <<<"$HELP"; then
@@ -35,7 +36,7 @@ if [ "$rc" -eq 0 ]; then
 fi
 echo "ok: online rough-cut fails cleanly when API key is absent (exit $rc)"
 
-echo "==> 4/5 Full synthetic sample pipeline, exports & read-only media/ SHA-256"
+echo "==> 4/6 Full synthetic sample pipeline, exports & read-only media/ SHA-256"
 P="$TMP_DIR/sample.focuscut"
 "${CLI[@]}" make-sample --out "$P" >/dev/null
 HASH_BEFORE="$(find "$P/media" -type f | sort | xargs sha256sum)"
@@ -54,6 +55,11 @@ HASH_BEFORE="$(find "$P/media" -type f | sort | xargs sha256sum)"
 "${CLI[@]}" storyboard --project "$P" --from-ms 0 --to-ms 6000 --every-ms 2000 --out "$P/derived/sb.png" | python3 -m json.tool >/dev/null
 "${CLI[@]}" cut-preview --project "$P" --cut-index 0 --out "$P/derived/seam.wav" | python3 -m json.tool >/dev/null
 "${CLI[@]}" declare-click --project "$P" --t-ms 15000 --x 0.5 --y 0.5 --recluster | python3 -m json.tool >/dev/null
+
+# Verify bare-filename output works from arbitrary CWD
+ABS_CLI="$(pwd)/target/release/focuscut-cli"
+(cd "$TMP_DIR" && "$ABS_CLI" export --project "$P" --format srt --out bare_out.srt >/dev/null)
+test -s "$TMP_DIR/bare_out.srt"
 
 # Shorten copy duration for fast MP4/GIF export verification
 P_EXP="$TMP_DIR/export.focuscut"

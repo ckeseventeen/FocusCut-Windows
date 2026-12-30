@@ -1,6 +1,6 @@
 import { Plus, Minus } from "lucide-react";
 import type { EditorStatePayload } from "../types";
-import { ZOOM_DEFAULT_SCALE, ZOOM_SCALE_STEP } from "../utils";
+import { findKeepRangeForZoom, ZOOM_DEFAULT_SCALE, ZOOM_SCALE_STEP } from "../utils";
 
 interface Props {
   editor: EditorStatePayload;
@@ -10,6 +10,7 @@ interface Props {
   onSeek: (us: number) => void;
   onAdjustZoom: (id: string, delta: number) => void;
   onAddZoomAtPlayhead: (startUs: number, endUs: number, scale: number) => void;
+  onWarn?: (msg: string) => void;
 }
 
 export function TimelineBar({
@@ -20,6 +21,7 @@ export function TimelineBar({
   onSeek,
   onAdjustZoom,
   onAddZoomAtPlayhead,
+  onWarn,
 }: Props) {
   const total = Math.max(1, editor.project.sourceDurationUs);
   const pct = (us: number) => Math.max(0, Math.min(100, (us / total) * 100));
@@ -31,9 +33,12 @@ export function TimelineBar({
   };
 
   const handleAddZoom = () => {
-    const startUs = Math.max(0, Math.min(total - 1_500_000, playheadUs));
-    const endUs = Math.min(total, startUs + 1_500_000);
-    onAddZoomAtPlayhead(startUs, Math.max(startUs + 100_000, endUs), ZOOM_DEFAULT_SCALE);
+    const range = findKeepRangeForZoom(playheadUs, 1_500_000, editor.timeline.segments, total);
+    if (!range) {
+      onWarn?.("当前时间线没有保留片段（keep），无法添加缩放");
+      return;
+    }
+    onAddZoomAtPlayhead(range.startUs, range.endUs, ZOOM_DEFAULT_SCALE);
   };
 
   const zooms = [...editor.timeline.zooms].sort((a, b) => a.sourceStartUs - b.sourceStartUs);

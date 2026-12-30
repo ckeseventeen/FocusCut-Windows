@@ -5,13 +5,10 @@ use focuscut_core::audio::{
 use focuscut_core::constants::AppConstants;
 use focuscut_core::edl::EdlValidator;
 use focuscut_core::llm::{RoughCutApplier, ScriptAlignedRoughCut};
-use focuscut_core::model::{Layout, Segment, Timeline, TrackType, Transcript};
+use focuscut_core::model::{Layout, Timeline, TrackType, Transcript};
 use focuscut_core::package::{MediaIntegrity, ProjectPackage, TimelineSnapshotStore};
 use focuscut_core::subtitles::FillerWordDetector;
-use focuscut_media::{
-    ExportFormat, ExportOptions, ExportService, FfmpegTools, OpenAiCompatibleClient,
-    RoughCutRequestOptions,
-};
+use focuscut_media::{OpenAiCompatibleClient, RoughCutRequestOptions};
 use serde::Serialize;
 use std::path::Path;
 
@@ -47,7 +44,13 @@ pub fn inspect(root: &Path) -> u8 {
             return 1;
         }
     };
-    let timeline_dur = load_timeline(&pkg, project.source_duration_us).timeline_duration_us();
+    let timeline = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct InspectInfo<'a> {
@@ -69,7 +72,7 @@ pub fn inspect(root: &Path) -> u8 {
         schema_version: project.schema_version,
         state,
         source_duration_us: project.source_duration_us,
-        timeline_duration_us: timeline_dur,
+        timeline_duration_us: timeline.timeline_duration_us(),
         canvas: project.canvas,
         style: &project.style,
         tracks: &project.tracks,
@@ -132,7 +135,13 @@ pub fn measure_cuts(root: &Path) -> u8 {
             return 1;
         }
     };
-    let tl = load_timeline(&pkg, project.source_duration_us);
+    let tl = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let Some(mic) = project.tracks.iter().find(|t| t.track_type == TrackType::Microphone) else {
         eprintln!("error: missing microphone track");
         return 1;
@@ -144,7 +153,7 @@ pub fn measure_cuts(root: &Path) -> u8 {
             return 1;
         }
     };
-    let rep = AudioMeasurement::measure_splices(&tl, &wave);
+    let rep = AudioMeasurement::measure_splices_with_offset(&tl, &wave, mic.start_offset_us);
     let _ = print_json(&rep);
     if rep.ok { 0 } else { 1 }
 }
@@ -162,19 +171,23 @@ pub fn transcribe(root: &Path, engine: &str, language: &str) -> u8 {
             return 1;
         }
     };
-    let silences = if let Some(mic) = project.tracks.iter().find(|t| t.track_type == TrackType::Microphone && t.file.ends_with(".wav")) {
+    let silences = if let Some(mic) = project
+        .tracks
+        .iter()
+        .find(|t| t.track_type == TrackType::Microphone && t.file.to_ascii_lowercase().ends_with(".wav"))
+    {
         pkg.load_wave(mic).map(|w| SilenceDetector::detect_default(&w)).unwrap_or_default()
     } else {
         Vec::new()
     };
     let mut tr = if pkg.transcript_json().exists() {
-        pkg.load_transcript().unwrap_or(Transcript {
-            schema_version: AppConstants::SCHEMA_VERSION,
-            language: language.into(),
-            model: "silence_envelope".into(),
-            words: Vec::new(),
-            silences: Vec::new(),
-        })
+        match pkg.load_transcript() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: corrupt transcript.json: {e}");
+                return 1;
+            }
+        }
     } else {
         Transcript {
             schema_version: AppConstants::SCHEMA_VERSION,
@@ -210,22 +223,38 @@ pub async fn rough_cut(
             return 1;
         }
     };
-    let base_tl = load_timeline(&pkg, project.source_duration_us);
+    let base_tl = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let store = TimelineSnapshotStore::new(pkg.clone());
 
     if offline {
-        let tr = pkg.load_transcript().unwrap_or(Transcript {
-            schema_version: 1,
-            language: "zh".into(),
-            model: "offline".into(),
-            words: Vec::new(),
-            silences: Vec::new(),
-        });
+        let tr = if pkg.transcript_json().exists() {
+            match pkg.load_transcript() {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: corrupt transcript.json: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            Transcript {
+                schema_version: AppConstants::SCHEMA_VERSION,
+                language: "zh".into(),
+                model: "offline".into(),
+                words: Vec::new(),
+                silences: Vec::new(),
+            }
+        };
         let events = pkg.load_mouse_events().unwrap_or_default();
-        let (next_tl, summary) = if fillers {
+        let (next_tl, next_tr, summary) = if fillers {
             let sug = FillerWordDetector::build_rough_cut_suggestion(&tr, &events, false, true);
             match RoughCutApplier::apply(&sug, &tr, &base_tl, project.source_duration_us, Layout::MacWithPip) {
-                Ok((tl, _)) => (tl, sug.summary),
+                Ok((tl, _)) => (tl, None, sug.summary),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 1;
@@ -239,10 +268,7 @@ pub async fn rough_cut(
             let tel = pkg.load_prompter_telemetry().ok().flatten();
             let sug = ScriptAlignedRoughCut::analyze(&tr, &script_doc, tel.as_ref());
             match RoughCutApplier::apply(&sug, &tr, &base_tl, project.source_duration_us, Layout::MacWithPip) {
-                Ok((tl, next_tr)) => {
-                    let _ = pkg.write_json(&next_tr, &pkg.transcript_json());
-                    (tl, sug.summary)
-                }
+                Ok((tl, updated_tr)) => (tl, Some(updated_tr), sug.summary),
                 Err(e) => {
                     eprintln!("error: {e}");
                     return 1;
@@ -251,12 +277,17 @@ pub async fn rough_cut(
         } else {
             let silences = if !tr.silences.is_empty() {
                 tr.silences.clone()
-            } else if let Some(mic) = project.tracks.iter().find(|t| t.track_type == TrackType::Microphone && t.file.ends_with(".wav")) {
+            } else if let Some(mic) = project
+                .tracks
+                .iter()
+                .find(|t| t.track_type == TrackType::Microphone && t.file.to_ascii_lowercase().ends_with(".wav"))
+            {
                 pkg.load_wave(mic).map(|w| SilenceDetector::detect_default(&w)).unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let tl = AutoSilenceCutter::build_timeline(
+            let tl = AutoSilenceCutter::apply_to_timeline(
+                &base_tl,
                 project.source_duration_us,
                 &silences,
                 &tr.words,
@@ -264,9 +295,9 @@ pub async fn rough_cut(
                 AppConstants::BREATH_DEFAULT_US,
                 Layout::MacWithPip,
             );
-            (tl, "offline silence rough cut complete".into())
+            (tl, None, "offline silence rough cut complete".into())
         };
-        if let Err(e) = store.commit(&next_tl, project.source_duration_us) {
+        if let Err(e) = store.commit_with_transcript(&next_tl, next_tr.as_ref(), project.source_duration_us) {
             eprintln!("error: {e}");
             return 1;
         }
@@ -283,16 +314,15 @@ pub async fn rough_cut(
     let tr = match pkg.load_transcript() {
         Ok(t) => t,
         Err(_) => {
-            // Check credential first so missing-key calls fail clearly even on bare dirs.
             let has_key = focuscut_media::SecretStore::load(account)
                 .ok()
                 .flatten()
                 .is_some_and(|k| !k.trim().is_empty());
             if !has_key {
                 eprintln!("error: missing API key for account '{account}'");
-                return 1;
+            } else {
+                eprintln!("error: missing data/transcript.json");
             }
-            eprintln!("error: missing data/transcript.json");
             return 1;
         }
     };
@@ -304,20 +334,25 @@ pub async fn rough_cut(
     };
     let script_doc = pkg.load_script().ok().flatten();
     let tel = pkg.load_prompter_telemetry().ok().flatten();
-    let sug = match client.suggest_rough_cut(&tr, script_doc.as_ref(), tel.as_ref(), &opts).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    match RoughCutApplier::apply(&sug, &tr, &base_tl, project.source_duration_us, Layout::MacWithPip) {
-        Ok((next_tl, next_tr)) => {
-            if let Err(e) = store.commit(&next_tl, project.source_duration_us) {
+    match client
+        .suggest_and_apply_rough_cut(
+            &tr,
+            &base_tl,
+            project.source_duration_us,
+            script_doc.as_ref(),
+            tel.as_ref(),
+            &opts,
+            Layout::MacWithPip,
+        )
+        .await
+    {
+        Ok((sug, next_tl, next_tr)) => {
+            if let Err(e) =
+                store.commit_with_transcript(&next_tl, Some(&next_tr), project.source_duration_us)
+            {
                 eprintln!("error: {e}");
                 return 1;
             }
-            let _ = pkg.write_json(&next_tr, &pkg.transcript_json());
             let _ = print_json(&serde_json::json!({
                 "ok": true,
                 "mode": "online",
@@ -333,61 +368,9 @@ pub async fn rough_cut(
     }
 }
 
-pub fn export(
-    root: &Path,
-    format: &str,
-    preset: &str,
-    out: &Path,
-    _measure: bool,
-    normalize_loudness: bool,
-) -> u8 {
-    let fmt = match format.to_lowercase().as_str() {
-        "mp4" => ExportFormat::Mp4,
-        "gif" => ExportFormat::Gif,
-        "fcpxml" => ExportFormat::Fcpxml,
-        "srt" => ExportFormat::Srt,
-        other => {
-            eprintln!("error: unknown export format '{other}' (expected mp4|gif|fcpxml|srt)");
-            return 2;
-        }
-    };
-    if out.as_os_str().to_string_lossy().trim().is_empty() {
-        eprintln!("error: --out must not be empty");
-        return 2;
-    }
-    let pkg = ProjectPackage::new(root);
-    let tools = FfmpegTools::locate(None).ok();
-    let opts = ExportOptions {
-        format: fmt,
-        preset: preset.into(),
-        output_path: out.to_path_buf(),
-        normalize_loudness,
-        fps_override: None,
-    };
-    match ExportService::export(&pkg, &opts, tools.as_ref()) {
-        Ok(meas) => {
-            let _ = print_json(&meas);
-            eprintln!("exported {} -> {} ({} bytes)", meas.format, meas.output_path, meas.bytes);
-            0
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
-}
-
-pub fn load_timeline(pkg: &ProjectPackage, source_duration_us: i64) -> Timeline {
-    if pkg.timeline_json().exists() {
-        if let Ok(bytes) = pkg.load_timeline_data() {
-            if let Ok(tl) = serde_json::from_slice::<Timeline>(&bytes) {
-                return tl;
-            }
-        }
-    }
-    Timeline {
-        schema_version: AppConstants::SCHEMA_VERSION,
-        segments: vec![Segment::keep("seg_0001", 0, source_duration_us, Layout::MacWithPip, None)],
-        zooms: Vec::new(),
-    }
+pub fn load_timeline(
+    pkg: &ProjectPackage,
+    source_duration_us: i64,
+) -> Result<Timeline, focuscut_core::package::ProjectPackageError> {
+    pkg.load_timeline_or_default(source_duration_us)
 }

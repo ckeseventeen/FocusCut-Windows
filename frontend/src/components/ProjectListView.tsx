@@ -6,11 +6,12 @@ import type { EditorStatePayload, ProjectSummary } from "../types";
 import { formatDurationShort } from "../utils";
 
 interface Props {
+  refreshKey?: number;
   onOpened: (payload: EditorStatePayload) => void;
   onOpenSettings: () => void;
 }
 
-export function ProjectListView({ onOpened, onOpenSettings }: Props) {
+export function ProjectListView({ refreshKey = 0, onOpened, onOpenSettings }: Props) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [workspace, setWorkspace] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +30,7 @@ export function ProjectListView({ onOpened, onOpenSettings }: Props) {
 
   useEffect(() => {
     void reload();
-  }, []);
+  }, [refreshKey]);
 
   const handleCreateSample = async () => {
     setBusy(true);

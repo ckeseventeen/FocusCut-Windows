@@ -97,6 +97,33 @@ impl ProjectPackage {
         read_bytes(&self.timeline_json())
     }
 
+    pub fn load_timeline_or_default(
+        &self,
+        source_duration_us: i64,
+    ) -> Result<crate::model::Timeline, ProjectPackageError> {
+        let p = self.timeline_json();
+        if !p.exists() {
+            let segs = if source_duration_us > 0 {
+                vec![crate::model::Segment::keep(
+                    "seg_0001",
+                    0,
+                    source_duration_us,
+                    crate::model::Layout::MacWithPip,
+                    None,
+                )]
+            } else {
+                Vec::new()
+            };
+            return Ok(crate::model::Timeline {
+                schema_version: crate::constants::AppConstants::SCHEMA_VERSION,
+                segments: segs,
+                zooms: Vec::new(),
+            });
+        }
+        let bytes = read_bytes(&p)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub fn load_transcript(&self) -> Result<Transcript, ProjectPackageError> {
         let bytes = read_bytes(&self.transcript_json())?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -176,14 +203,16 @@ pub fn read_bytes(path: &Path) -> Result<Vec<u8>, ProjectPackageError> {
 }
 
 pub fn write_bytes_atomically(data: &[u8], dest: &Path) -> Result<(), ProjectPackageError> {
-    let dir = dest.parent().ok_or_else(|| ProjectPackageError::RenameFailed {
-        path: dest.display().to_string(),
-        reason: "destination has no parent directory".into(),
-    })?;
-    fs::create_dir_all(dir).map_err(|source| ProjectPackageError::Io {
-        path: dir.display().to_string(),
-        source,
-    })?;
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if dir != Path::new(".") {
+        fs::create_dir_all(dir).map_err(|source| ProjectPackageError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+    }
 
     let file_name = dest
         .file_name()

@@ -26,8 +26,9 @@ impl FcpxmlExporter {
             (Some(v), Some(a)) if a.file != v.file => Some(a),
             _ => None,
         };
-        let primary_has_audio =
-            primary.is_some_and(|t| t.track_type == TrackType::Microphone || t.file.ends_with(".wav"));
+        let primary_has_audio = primary.is_some_and(|t| {
+            t.track_type == TrackType::Microphone || t.file.to_ascii_lowercase().ends_with(".wav")
+        });
 
         let keeps: Vec<&Segment> = timeline
             .segments
@@ -181,11 +182,39 @@ fn format_frames(frames: i64, fps: i64) -> String {
 }
 
 fn path_to_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let mut raw = abs.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = raw.strip_prefix("//?/") {
+        raw = stripped.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len() + 16);
+    let mut i = 0;
+    // Preserve Windows drive colon (e.g. `C:/...`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        encoded.push(bytes[0] as char);
+        encoded.push(':');
+        i = 2;
+    }
+    for &b in &bytes[i..] {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
     } else {
-        format!("file:///{raw}")
+        format!("file:///{encoded}")
     }
 }
 

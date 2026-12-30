@@ -128,3 +128,98 @@ fn default_workspace_dir() -> PathBuf {
     }
     std::env::temp_dir().join("FocusCut")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::projects::{quick_integrity_check, scan_workspace_projects};
+    use focuscut_core::audio::SampleGenerator;
+    use focuscut_core::edl::TimelineEditor;
+    use focuscut_core::package::MediaIntegrity;
+
+    #[test]
+    fn app_state_tracks_active_package_and_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let state = AppState {
+            settings: Mutex::new(AppSettings {
+                workspace_directory: ws.display().to_string(),
+                ..AppSettings::default()
+            }),
+            settings_path: tmp.path().join("settings.json"),
+            active_package: Mutex::new(None),
+            active_store: Mutex::new(None),
+            llm_client: OpenAiCompatibleClient::new(),
+        };
+        assert!(state.current_package().is_err());
+
+        let sample_dir = ws.join("Demo.focuscut");
+        SampleGenerator::generate(&sample_dir).unwrap();
+        let pkg = ProjectPackage::new(&sample_dir);
+        MediaIntegrity::record_checksums(&pkg).unwrap();
+
+        let _ = state.set_active_package(pkg.clone());
+        assert_eq!(state.current_package().unwrap().root, sample_dir);
+        assert!(quick_integrity_check(&pkg));
+
+        let listed = scan_workspace_projects(&ws).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].integrity_ok);
+
+        // Removing a tracked media file flips quick check to false without hashing.
+        let proj = pkg.load_project().unwrap();
+        fs::remove_file(pkg.track_path(&proj.tracks[0])).unwrap();
+        assert!(!quick_integrity_check(&pkg));
+
+        state.clear_active_if_matches(&sample_dir);
+        assert!(state.current_package().is_err());
+    }
+
+    #[test]
+    fn editor_zoom_upsert_at_end_never_panics_and_ids_stay_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("z.focuscut");
+        SampleGenerator::generate(&dir).unwrap();
+        let pkg = ProjectPackage::new(&dir);
+        let proj = pkg.load_project().unwrap();
+        let base = pkg.load_timeline_or_default(proj.source_duration_us).unwrap();
+        let tl1 = TimelineEditor::upsert_zoom(
+            &base,
+            proj.source_duration_us,
+            None,
+            proj.source_duration_us,
+            proj.source_duration_us + 1_000_000,
+            0.5,
+            0.5,
+            1.6,
+        )
+        .unwrap();
+        let tl2 = TimelineEditor::upsert_zoom(
+            &tl1,
+            proj.source_duration_us,
+            None,
+            1_000_000,
+            2_000_000,
+            0.3,
+            0.4,
+            1.8,
+        )
+        .unwrap();
+        assert_eq!(tl2.zooms.len(), 2);
+        let mut trimmed = tl2.clone();
+        let removed_id = trimmed.zooms[0].id.clone();
+        trimmed.zooms.retain(|z| z.id != removed_id);
+        let tl3 = TimelineEditor::upsert_zoom(
+            &trimmed,
+            proj.source_duration_us,
+            None,
+            3_000_000,
+            4_000_000,
+            0.6,
+            0.6,
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(tl3.zooms.len(), 2);
+    }
+}

@@ -202,9 +202,15 @@ impl PrompterAlignmentEngine {
         let spoken_tokens = tokenize(spoken);
         let mut best: Option<(usize, f64, String)> = None;
 
-        for idx in current_idx..=win_end {
-            let (ratio, anchor) =
-                match_score(&self.document.sentences[idx], &norm_spoken, &spoken_tokens);
+        for (idx, sentence) in self
+            .document
+            .sentences
+            .iter()
+            .enumerate()
+            .take(win_end + 1)
+            .skip(current_idx)
+        {
+            let (ratio, anchor) = match_score(sentence, &norm_spoken, &spoken_tokens);
             let threshold = if idx == current_idx {
                 AppConstants::PROMPTER_MIN_ANCHOR_MATCH_RATIO
             } else {

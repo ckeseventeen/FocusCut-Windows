@@ -1,19 +1,21 @@
 use crate::state::AppState;
 use base64::Engine;
 use focuscut_core::constants::AppConstants;
+use focuscut_core::edl::TimelineEditor;
 use focuscut_core::llm::{RoughCutAction, RoughCutApplier, RoughCutSuggestion};
 use focuscut_core::model::{
-    Easing, Layout, MouseEvent, PrompterMode, RedactionRegion, ScriptDocument, Segment,
-    SegmentStatus, Style, TargetPoint, Timeline, Transcript, Zoom,
+    Layout, MouseEvent, PrompterMode, RedactionRegion, ScriptDocument, SegmentStatus, Style,
+    Timeline, Transcript,
 };
 use focuscut_core::package::{ProjectPackage, TimelineSnapshotStore};
 use focuscut_core::subtitles::{SubtitleCleanupOptions, SubtitleCue, SubtitleGenerator};
 use focuscut_core::zoom::{PortraitAvoidance, ZoomClusterer};
+use focuscut_media::audit_render::{decode_screen_frame, decode_track_frame};
+use focuscut_media::compositor::active_layout_at;
 use focuscut_media::import::{ImportRole, MediaImporter};
 use focuscut_media::{CompositorResources, FfmpegTools, FrameCompositor};
-use image::ImageFormat;
+use image::codecs::jpeg::JpegEncoder;
 use serde::Serialize;
-use std::io::Cursor;
 use std::path::PathBuf;
 use tauri::State;
 
@@ -41,7 +43,7 @@ pub fn build_editor_state(
     message: Option<String>,
 ) -> Result<EditorStatePayload, String> {
     let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let timeline = load_timeline(pkg, project.source_duration_us);
+    let timeline = load_timeline(pkg, project.source_duration_us)?;
     let transcript = pkg.load_transcript().ok();
     let mouse_events = pkg.load_mouse_events().unwrap_or_default();
     let script = pkg.load_script().ok().flatten();
@@ -72,19 +74,9 @@ pub fn build_editor_state(
     })
 }
 
-pub fn load_timeline(pkg: &ProjectPackage, source_duration_us: i64) -> Timeline {
-    if pkg.timeline_json().exists() {
-        if let Ok(b) = pkg.load_timeline_data() {
-            if let Ok(tl) = serde_json::from_slice::<Timeline>(&b) {
-                return tl;
-            }
-        }
-    }
-    Timeline {
-        schema_version: AppConstants::SCHEMA_VERSION,
-        segments: vec![Segment::keep("seg_0001", 0, source_duration_us, Layout::MacWithPip, None)],
-        zooms: Vec::new(),
-    }
+pub fn load_timeline(pkg: &ProjectPackage, source_duration_us: i64) -> Result<Timeline, String> {
+    pkg.load_timeline_or_default(source_duration_us)
+        .map_err(|e| format!("failed to load data/timeline.json: {e}"))
 }
 
 #[tauri::command]
@@ -114,23 +106,20 @@ pub fn toggle_word_cut(word_index: usize, state: State<'_, AppState>) -> Result<
         return Err(format!("word index {word_index} out of bounds"));
     };
     let mid = word.start_us + (word.end_us - word.start_us) / 2;
-    let base = load_timeline(&pkg, project.source_duration_us);
+    let base = load_timeline(&pkg, project.source_duration_us)?;
     let already_cut = base
         .segments
         .iter()
         .any(|s| s.status == SegmentStatus::Cut && s.range().contains_us(mid));
 
     let next_tl = if already_cut {
-        let mut tl = base;
-        for seg in &mut tl.segments {
-            if seg.status == SegmentStatus::Cut && seg.range().contains_us(mid) {
-                seg.status = SegmentStatus::Keep;
-                seg.layout = Some(Layout::MacWithPip);
-                seg.audio_fade_us = Some(AppConstants::AUDIO_CROSSFADE_US);
-                seg.reason = Some("已恢复".into());
-            }
-        }
-        tl
+        TimelineEditor::restore_word_range(
+            &base,
+            word.start_us,
+            word.end_us,
+            project.source_duration_us,
+            Layout::MacWithPip,
+        )
     } else {
         let sug = RoughCutSuggestion {
             actions: vec![RoughCutAction::CutWordRange {
@@ -161,32 +150,18 @@ pub fn add_or_update_zoom(
     let pkg = state.current_package()?;
     let store = state.current_store()?;
     let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let mut tl = load_timeline(&pkg, project.source_duration_us);
-    let clamped_scale = scale.clamp(AppConstants::ZOOM_MIN_SCALE, 4.0);
-    let target_id = id.unwrap_or_else(|| format!("zoom_{:04}", tl.zooms.len() + 1));
-
-    if clamped_scale <= 1.001 {
-        tl.zooms.retain(|z| z.id != target_id);
-    } else {
-        let z = Zoom {
-            id: target_id.clone(),
-            source_start_us: source_start_us.clamp(0, project.source_duration_us),
-            source_end_us: source_end_us.clamp(source_start_us + 1, project.source_duration_us),
-            target_point: TargetPoint {
-                x: target_x.clamp(0.0, 1.0),
-                y: target_y.clamp(0.0, 1.0),
-            },
-            scale: clamped_scale,
-            easing: Easing::Spring,
-        };
-        if let Some(existing) = tl.zooms.iter_mut().find(|item| item.id == target_id) {
-            *existing = z;
-        } else {
-            tl.zooms.push(z);
-        }
-        tl.zooms.sort_by_key(|z| z.source_start_us);
-    }
-    store.commit(&tl, project.source_duration_us).map_err(|e| e.to_string())?;
+    let base = load_timeline(&pkg, project.source_duration_us)?;
+    let next = TimelineEditor::upsert_zoom(
+        &base,
+        project.source_duration_us,
+        id,
+        source_start_us,
+        source_end_us,
+        target_x,
+        target_y,
+        scale,
+    )?;
+    store.commit(&next, project.source_duration_us).map_err(|e| e.to_string())?;
     build_editor_state(&pkg, &store, None)
 }
 
@@ -195,7 +170,7 @@ pub fn adjust_zoom_scale(id: String, delta: f64, state: State<'_, AppState>) -> 
     let pkg = state.current_package()?;
     let store = state.current_store()?;
     let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let mut tl = load_timeline(&pkg, project.source_duration_us);
+    let mut tl = load_timeline(&pkg, project.source_duration_us)?;
     let mut msg = None;
     if let Some(idx) = tl.zooms.iter().position(|z| z.id == id) {
         let next = ((tl.zooms[idx].scale + delta) * 10.0).round() / 10.0;
@@ -203,7 +178,7 @@ pub fn adjust_zoom_scale(id: String, delta: f64, state: State<'_, AppState>) -> 
             tl.zooms.remove(idx);
             msg = Some("已缩回 1.0× 并移除该缩放块".into());
         } else {
-            tl.zooms[idx].scale = next.min(4.0);
+            tl.zooms[idx].scale = next.min(AppConstants::ZOOM_MAX_SCALE);
         }
     }
     store.commit(&tl, project.source_duration_us).map_err(|e| e.to_string())?;
@@ -215,38 +190,42 @@ pub fn delete_zoom(id: String, state: State<'_, AppState>) -> Result<EditorState
     let pkg = state.current_package()?;
     let store = state.current_store()?;
     let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let mut tl = load_timeline(&pkg, project.source_duration_us);
+    let mut tl = load_timeline(&pkg, project.source_duration_us)?;
     tl.zooms.retain(|z| z.id != id);
     store.commit(&tl, project.source_duration_us).map_err(|e| e.to_string())?;
     build_editor_state(&pkg, &store, None)
 }
 
 #[tauri::command]
-pub fn recluster_zooms(state: State<'_, AppState>) -> Result<EditorStatePayload, String> {
+pub async fn recluster_zooms(state: State<'_, AppState>) -> Result<EditorStatePayload, String> {
     let pkg = state.current_package()?;
     let store = state.current_store()?;
-    let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let events = pkg.load_mouse_events().unwrap_or_default();
-    let mut tl = load_timeline(&pkg, project.source_duration_us);
-    let keeps: Vec<_> = tl
-        .segments
-        .iter()
-        .filter(|s| s.status == SegmentStatus::Keep)
-        .map(|s| s.range())
-        .collect();
-    let av = PortraitAvoidance::from_style(&project.style);
-    tl.zooms = ZoomClusterer::generate_zooms(
-        &events,
-        project.source_duration_us,
-        Some(&keeps),
-        AppConstants::ZOOM_DEFAULT_SCALE,
-        av.as_ref(),
-        true,
-        AppConstants::ZOOM_MIN_EFFECTIVE_DURATION_US,
-    );
-    let count = tl.zooms.len();
-    store.commit(&tl, project.source_duration_us).map_err(|e| e.to_string())?;
-    build_editor_state(&pkg, &store, Some(format!("已智能聚类生成 {count} 个缩放区间（含人像避让）")))
+    tauri::async_runtime::spawn_blocking(move || {
+        let project = pkg.load_project().map_err(|e| e.to_string())?;
+        let events = pkg.load_mouse_events().unwrap_or_default();
+        let mut tl = load_timeline(&pkg, project.source_duration_us)?;
+        let keeps: Vec<_> = tl
+            .segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Keep)
+            .map(|s| s.range())
+            .collect();
+        let av = PortraitAvoidance::from_style(&project.style);
+        tl.zooms = ZoomClusterer::generate_zooms(
+            &events,
+            project.source_duration_us,
+            Some(&keeps),
+            AppConstants::ZOOM_DEFAULT_SCALE,
+            av.as_ref(),
+            true,
+            AppConstants::ZOOM_MIN_EFFECTIVE_DURATION_US,
+        );
+        let count = tl.zooms.len();
+        store.commit(&tl, project.source_duration_us).map_err(|e| e.to_string())?;
+        build_editor_state(&pkg, &store, Some(format!("已智能聚类生成 {count} 个缩放区间（含人像避让）")))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -296,32 +275,75 @@ pub fn redo_timeline(state: State<'_, AppState>) -> Result<EditorStatePayload, S
 }
 
 #[tauri::command]
-pub fn attach_track(source_path: String, role: String, state: State<'_, AppState>) -> Result<EditorStatePayload, String> {
+pub async fn attach_track(
+    source_path: String,
+    role: String,
+    state: State<'_, AppState>,
+) -> Result<EditorStatePayload, String> {
     let pkg = state.current_package()?;
     let store = state.current_store()?;
-    let parsed = ImportRole::parse(&role).ok_or_else(|| format!("unknown track role: {role}"))?;
     let custom_ff = state.current_settings().ffmpeg_path.map(PathBuf::from);
-    let tools = FfmpegTools::locate(custom_ff.as_deref()).ok();
-    MediaImporter::attach_media(&pkg, &PathBuf::from(source_path), parsed, tools.as_ref())
-        .map_err(|e| e.to_string())?;
-    build_editor_state(&pkg, &store, Some("已补充素材轨道".into()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = ImportRole::parse(&role).ok_or_else(|| format!("unknown track role: {role}"))?;
+        let tools = FfmpegTools::locate(custom_ff.as_deref()).ok();
+        MediaImporter::attach_media(&pkg, &PathBuf::from(source_path), parsed, tools.as_ref())
+            .map_err(|e| e.to_string())?;
+        build_editor_state(&pkg, &store, Some("已补充素材轨道".into()))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-pub fn render_preview_frame(source_us: i64, state: State<'_, AppState>) -> Result<String, String> {
+pub async fn render_preview_frame(
+    source_us: i64,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     let pkg = state.current_package()?;
-    let project = pkg.load_project().map_err(|e| e.to_string())?;
-    let timeline = load_timeline(&pkg, project.source_duration_us);
-    let events = pkg.load_mouse_events().unwrap_or_default();
-    let redactions = pkg.load_redactions().unwrap_or_default();
-    let res = CompositorResources::build(&events, &pkg.root, &project.style);
-    let frame = FrameCompositor::render_frame(
-        640, 360, source_us, &project.style, &timeline, None, None, &events,
-        &redactions, None, &res, false,
-    );
-    let mut png = Vec::new();
-    frame
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+    let custom_ff = state.current_settings().ffmpeg_path.map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        let project = pkg.load_project().map_err(|e| e.to_string())?;
+        let timeline = load_timeline(&pkg, project.source_duration_us)?;
+        let events = pkg.load_mouse_events().unwrap_or_default();
+        let redactions = pkg.load_redactions().unwrap_or_default();
+        let cues = if project.style.subtitles_burn_enabled && pkg.transcript_json().exists() {
+            pkg.load_transcript()
+                .ok()
+                .map(|tr| SubtitleGenerator::generate(&tr, &timeline, &SubtitleCleanupOptions::default()).0)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let tools = FfmpegTools::locate(custom_ff.as_deref()).ok();
+        let (w, h) = (640u32, 360u32);
+        let is_ios = active_layout_at(source_us, &timeline) == Layout::IosShowcase;
+        let src_frame = decode_screen_frame(&pkg, &project, is_ios, source_us, w, h, tools.as_ref());
+        let cam_frame = if project.style.portrait_mode != "off" {
+            let pip_h = ((h as f64 * project.style.portrait_scale).round() as u32).clamp(32, h / 2);
+            let pip_w = if project.style.portrait_shape == "circle" {
+                pip_h
+            } else {
+                (pip_h * 4 / 3).min(w / 2)
+            };
+            decode_track_frame(&pkg, &project, focuscut_core::model::TrackType::Camera, source_us, pip_w, pip_h, tools.as_ref())
+        } else {
+            None
+        };
+        let res = CompositorResources::build(&events, &pkg.root, &project.style);
+        let frame = FrameCompositor::render_frame(
+            w, h, source_us, &project.style, &timeline, src_frame.as_ref(), cam_frame.as_ref(),
+            &events, &redactions, SubtitleGenerator::active_cue(source_us, &cues), &res, false,
+        );
+        let mut jpeg = Vec::new();
+        let rgb = image::DynamicImage::ImageRgba8(frame).into_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpeg, 82);
+        enc.encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())?;
+        Ok(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        ))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }

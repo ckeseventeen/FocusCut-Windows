@@ -47,9 +47,9 @@ pub fn delete_llm_api_key() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn check_environment(state: State<'_, AppState>) -> EnvironmentStatus {
+pub async fn check_environment(state: State<'_, AppState>) -> Result<EnvironmentStatus, String> {
     let custom_ff = state.current_settings().ffmpeg_path.map(PathBuf::from);
-    match FfmpegTools::locate(custom_ff.as_deref()) {
+    tauri::async_runtime::spawn_blocking(move || match FfmpegTools::locate(custom_ff.as_deref()) {
         Ok(tools) => EnvironmentStatus {
             os: std::env::consts::OS.into(),
             ffmpeg_available: true,
@@ -64,7 +64,9 @@ pub fn check_environment(state: State<'_, AppState>) -> EnvironmentStatus {
             h264_encoder: None,
             capture_phase_status: "Phase 2 (WGC + WASAPI + WH_MOUSE_LL + WDA_EXCLUDEFROMCAPTURE)".into(),
         },
-    }
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
 }
 
 #[tauri::command]

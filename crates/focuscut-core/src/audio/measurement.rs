@@ -95,7 +95,15 @@ impl AudioMeasurement {
     }
 
     pub fn measure_splices(timeline: &Timeline, wave: &PcmWaveFile) -> CutJumpReport {
-        let rendered = AudioCrossfadeRenderer::render_single(timeline, wave, 0);
+        Self::measure_splices_with_offset(timeline, wave, 0)
+    }
+
+    pub fn measure_splices_with_offset(
+        timeline: &Timeline,
+        wave: &PcmWaveFile,
+        start_offset_us: i64,
+    ) -> CutJumpReport {
+        let rendered = AudioCrossfadeRenderer::render_single(timeline, wave, start_offset_us);
         let full_scale = rendered.full_scale();
         let win_frames = rendered.frame_index_for_us(10_000).max(1);
         let mut cuts = Vec::new();

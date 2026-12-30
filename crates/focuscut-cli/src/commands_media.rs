@@ -4,7 +4,7 @@ use focuscut_core::constants::AppConstants;
 use focuscut_core::model::{MouseEvent, MouseEventJsonl, MouseEventType, SegmentStatus};
 use focuscut_core::package::{ProjectPackage, TimelineSnapshotStore};
 use focuscut_core::zoom::{PortraitAvoidance, ZoomClusterer};
-use focuscut_media::{FfmpegTools, FrameAuditRenderer};
+use focuscut_media::{ExportFormat, ExportOptions, ExportService, FfmpegTools, FrameAuditRenderer};
 use std::path::Path;
 
 pub fn frame(
@@ -23,7 +23,13 @@ pub fn frame(
             return 1;
         }
     };
-    let timeline = load_timeline(&pkg, project.source_duration_us);
+    let timeline = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let source_us = if let Some(oms) = output_ms {
         map_output_to_source_us(oms * 1_000, &timeline)
     } else if let Some(sms) = source_ms {
@@ -137,7 +143,13 @@ pub fn declare_click(
 
     let mut zoom_count = None;
     if recluster {
-        let mut tl = load_timeline(&pkg, project.source_duration_us);
+        let mut tl = match load_timeline(&pkg, project.source_duration_us) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: failed to load timeline.json: {e}");
+                return 1;
+            }
+        };
         let keeps: Vec<_> = tl
             .segments
             .iter()
@@ -188,4 +200,49 @@ fn map_output_to_source_us(output_us: i64, timeline: &focuscut_core::model::Time
         .rfind(|s| s.status == SegmentStatus::Keep)
         .map(|s| s.source_end_us)
         .unwrap_or(0)
+}
+
+pub fn export(
+    root: &Path,
+    format: &str,
+    preset: &str,
+    out: &Path,
+    _measure: bool,
+    normalize_loudness: bool,
+) -> u8 {
+    let fmt = match format.to_lowercase().as_str() {
+        "mp4" => ExportFormat::Mp4,
+        "gif" => ExportFormat::Gif,
+        "fcpxml" => ExportFormat::Fcpxml,
+        "srt" => ExportFormat::Srt,
+        other => {
+            eprintln!("error: unknown export format '{other}' (expected mp4|gif|fcpxml|srt)");
+            return 2;
+        }
+    };
+    if out.as_os_str().to_string_lossy().trim().is_empty() {
+        eprintln!("error: --out must not be empty");
+        return 2;
+    }
+    let pkg = ProjectPackage::new(root);
+    let tools = FfmpegTools::locate(None).ok();
+    let opts = ExportOptions {
+        format: fmt,
+        preset: preset.into(),
+        output_path: out.to_path_buf(),
+        normalize_loudness,
+        fps_override: None,
+        max_gif_frames: None,
+    };
+    match ExportService::export(&pkg, &opts, tools.as_ref()) {
+        Ok(meas) => {
+            let _ = print_json(&meas);
+            eprintln!("exported {} -> {} ({} bytes)", meas.format, meas.output_path, meas.bytes);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }

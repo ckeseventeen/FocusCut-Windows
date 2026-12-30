@@ -120,13 +120,10 @@ impl MediaImporter {
                 duration_us = AppConstants::DEFAULT_IMPORTED_IMAGE_DURATION_US;
             }
         } else if is_audio {
-            let dest_name = format!("mic.{ext}");
-            let dest_path = pkg.media_dir().join(&dest_name);
-            fs::copy(source, &dest_path)?;
-            if ext != "wav" {
+            let probe_target = if ext != "wav" {
                 if let Some(ff) = tools {
                     let wav_path = pkg.media_dir().join("mic.wav");
-                    ff.extract_wav_48k_pcm24(&dest_path, &wav_path)?;
+                    ff.extract_wav_48k_pcm24(source, &wav_path)?;
                     tracks.push(Track {
                         id: "t_mic".into(),
                         track_type: TrackType::Microphone,
@@ -134,7 +131,11 @@ impl MediaImporter {
                         file: "media/mic.wav".into(),
                         start_offset_us: 0,
                     });
+                    wav_path
                 } else {
+                    let dest_name = format!("mic.{ext}");
+                    let dest_path = pkg.media_dir().join(&dest_name);
+                    fs::copy(source, &dest_path)?;
                     tracks.push(Track {
                         id: "t_mic".into(),
                         track_type: TrackType::Microphone,
@@ -142,8 +143,12 @@ impl MediaImporter {
                         file: format!("media/{dest_name}"),
                         start_offset_us: 0,
                     });
+                    dest_path
                 }
             } else {
+                let dest_name = format!("mic.{ext}");
+                let dest_path = pkg.media_dir().join(&dest_name);
+                fs::copy(source, &dest_path)?;
                 tracks.push(Track {
                     id: "t_mic".into(),
                     track_type: TrackType::Microphone,
@@ -151,9 +156,10 @@ impl MediaImporter {
                     file: format!("media/{dest_name}"),
                     start_offset_us: 0,
                 });
-            }
+                dest_path
+            };
             duration_us = if let Some(ff) = tools {
-                ff.probe(&dest_path)?.duration_us.max(1_000_000)
+                ff.probe(&probe_target)?.duration_us.max(1_000_000)
             } else {
                 AppConstants::DEFAULT_IMPORTED_IMAGE_DURATION_US
             };

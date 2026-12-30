@@ -5,10 +5,11 @@ import { api } from "../api";
 import type { AppSettings, EnvironmentStatus } from "../types";
 
 interface Props {
+  onSaved?: () => void;
   onClose: () => void;
 }
 
-export function SettingsModal({ onClose }: Props) {
+export function SettingsModal({ onSaved, onClose }: Props) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [hasKey, setHasKey] = useState(false);
@@ -41,6 +42,7 @@ export function SettingsModal({ onClose }: Props) {
         setHasKey(true);
         setApiKeyDraft("");
       }
+      onSaved?.();
       setMsg("设置已保存");
     } catch (e) {
       setMsg(String(e));

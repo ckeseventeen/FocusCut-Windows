@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Download, FileText, Redo2, Settings, ShieldCheck, Undo2, X } from "lucide-react";
 import { api } from "../api";
 import type { EditorStatePayload, ProjectAuditReport, StyleConfig } from "../types";
+import { advancePlayheadSkippingCuts } from "../utils";
 import { ExportModal } from "./ExportModal";
 import { PreviewCanvas } from "./PreviewCanvas";
 import { ScriptEditorModal } from "./ScriptEditorModal";
@@ -28,6 +29,34 @@ export function EditorView({ editor, onChange, onBack, onOpenSettings }: Props) 
   const [showScript, setShowScript] = useState(false);
   const [auditReport, setAuditReport] = useState<ProjectAuditReport | null>(null);
 
+  const stateSeqRef = useRef(0);
+  const segmentsRef = useRef(editor.timeline.segments);
+  segmentsRef.current = editor.timeline.segments;
+
+  const run = useCallback(
+    async (fn: () => Promise<EditorStatePayload>) => {
+      const seq = ++stateSeqRef.current;
+      setBusy(true);
+      try {
+        const next = await fn();
+        if (seq === stateSeqRef.current) {
+          onChange(next);
+          if (next.message) setToast({ text: next.message });
+        }
+      } catch (e) {
+        if (seq === stateSeqRef.current) {
+          setToast({ text: String(e), isError: true });
+        }
+      } finally {
+        if (seq === stateSeqRef.current) {
+          setBusy(false);
+        }
+      }
+    },
+    [onChange],
+  );
+
+  // Playback loop that automatically skips cut segments.
   useEffect(() => {
     if (!isPlaying) return;
     let last = performance.now();
@@ -36,12 +65,14 @@ export function EditorView({ editor, onChange, onBack, onOpenSettings }: Props) 
       const dtUs = Math.round((now - last) * 1000);
       last = now;
       setPlayheadUs((prev) => {
-        const next = prev + dtUs;
-        if (next >= editor.project.sourceDurationUs) {
-          setIsPlaying(false);
-          return 0;
-        }
-        return next;
+        const { nextUs, ended } = advancePlayheadSkippingCuts(
+          prev,
+          dtUs,
+          segmentsRef.current,
+          editor.project.sourceDurationUs,
+        );
+        if (ended) setIsPlaying(false);
+        return nextUs;
       });
       raf = requestAnimationFrame(tick);
     };
@@ -49,38 +80,40 @@ export function EditorView({ editor, onChange, onBack, onOpenSettings }: Props) 
     return () => cancelAnimationFrame(raf);
   }, [isPlaying, editor.project.sourceDurationUs]);
 
+  // Keep latest callbacks in refs so the global keydown listener binds only once.
+  const keyCtxRef = useRef({
+    busy,
+    canUndo: editor.canUndo,
+    canRedo: editor.canRedo,
+    run,
+    onOpenSettings,
+  });
+  keyCtxRef.current = { busy, canUndo: editor.canUndo, canRedo: editor.canRedo, run, onOpenSettings };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const ctx = keyCtxRef.current;
       if (e.code === "Space") {
         e.preventDefault();
         setIsPlaying((p) => !p);
       } else if (e.ctrlKey && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) void run(() => api.redoTimeline());
-        else void run(() => api.undoTimeline());
+        if (ctx.busy) return;
+        if (e.shiftKey) {
+          if (ctx.canRedo) void ctx.run(() => api.redoTimeline());
+        } else if (ctx.canUndo) {
+          void ctx.run(() => api.undoTimeline());
+        }
       } else if (e.ctrlKey && e.key === ",") {
         e.preventDefault();
-        onOpenSettings();
+        ctx.onOpenSettings();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
-
-  const run = async (fn: () => Promise<EditorStatePayload>) => {
-    setBusy(true);
-    try {
-      const next = await fn();
-      onChange(next);
-      if (next.message) setToast({ text: next.message });
-    } catch (e) {
-      setToast({ text: String(e), isError: true });
-    } finally {
-      setBusy(false);
-    }
-  };
+  }, []);
 
   const handleSetZoomScale = (id: string, scale: number) => {
     const z = editor.timeline.zooms.find((item) => item.id === id);
@@ -167,6 +200,7 @@ export function EditorView({ editor, onChange, onBack, onOpenSettings }: Props) 
             onSelectZoom={setSelectedZoomId}
             onSeek={setPlayheadUs}
             onAdjustZoom={(id, delta) => run(() => api.adjustZoomScale(id, delta))}
+            onWarn={(text) => setToast({ text, isError: true })}
             onAddZoomAtPlayhead={(startUs, endUs, scale) =>
               run(() =>
                 api.addOrUpdateZoom({
@@ -183,11 +217,14 @@ export function EditorView({ editor, onChange, onBack, onOpenSettings }: Props) 
 
         <StylePane
           editor={editor}
+          playheadUs={playheadUs}
           selectedZoomId={selectedZoomId}
           onUpdateStyle={(st: StyleConfig) => run(() => api.updateStyle(st))}
           onAdjustZoom={(id, delta) => run(() => api.adjustZoomScale(id, delta))}
           onSetZoomScale={handleSetZoomScale}
+          onDeleteZoom={(id) => run(() => api.deleteZoom(id))}
           onReclusterZooms={() => run(api.reclusterZooms)}
+          onUpdateRedactions={(regions) => run(() => api.updateRedactions(regions))}
           onAttachTrack={(path, role) => run(() => api.attachTrack(path, role))}
         />
       </div>

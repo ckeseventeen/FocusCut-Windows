@@ -106,7 +106,13 @@ pub fn subtitles(root: &Path, clean: bool, srt: bool, out: Option<&Path>) -> u8 
             return 1;
         }
     };
-    let timeline = load_timeline(&pkg, project.source_duration_us);
+    let timeline = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let tr = match pkg.load_transcript() {
         Ok(t) => t,
         Err(e) => {
@@ -157,7 +163,13 @@ pub fn chapters(root: &Path, format: &str, out: Option<&Path>) -> u8 {
             return 1;
         }
     };
-    let timeline = load_timeline(&pkg, project.source_duration_us);
+    let timeline = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let tr = pkg.load_transcript().ok();
     let script = pkg.load_script().ok().flatten();
     let tel = pkg.load_prompter_telemetry().ok().flatten();
@@ -191,7 +203,13 @@ pub fn idle(root: &Path, threshold_ms: i64, keep_ms: i64, apply: bool) -> u8 {
             return 1;
         }
     };
-    let base = load_timeline(&pkg, project.source_duration_us);
+    let base = match load_timeline(&pkg, project.source_duration_us) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: failed to load timeline.json: {e}");
+            return 1;
+        }
+    };
     let events = pkg.load_mouse_events().unwrap_or_default();
     let tr = pkg.load_transcript().ok();
     let words = tr.as_ref().map(|t| t.words.as_slice()).unwrap_or(&[]);

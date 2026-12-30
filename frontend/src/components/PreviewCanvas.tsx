@@ -1,7 +1,13 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Pause, Play, Plus } from "lucide-react";
+import { api } from "../api";
 import type { EditorStatePayload } from "../types";
-import { formatTimecode, ZOOM_SCALE_STEP } from "../utils";
+import {
+  evaluateSpringZoom,
+  findEventIndexAtOrBefore,
+  formatTimecode,
+  ZOOM_SCALE_STEP,
+} from "../utils";
 
 interface Props {
   editor: EditorStatePayload;
@@ -32,6 +38,48 @@ export function PreviewCanvas({
   selectedZoomId,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frameReqRef = useRef(0);
+  const lastFetchRef = useRef(0);
+  const [backendFrame, setBackendFrame] = useState<string | null>(null);
+
+  const hasVisualMedia = useMemo(() => {
+    const wp = editor.project.style.wallpaper;
+    if (wp.startsWith("assets/") || wp.startsWith("derived/")) return true;
+    return editor.project.tracks.some((t) => {
+      if (t.type !== "mac_screen" && t.type !== "ios_screen" && t.type !== "camera") return false;
+      return !t.file.toLowerCase().endsWith(".wav");
+    });
+  }, [editor.project.style.wallpaper, editor.project.tracks]);
+
+  const sortedEvents = useMemo(
+    () => [...editor.mouseEvents].sort((a, b) => a.tUs - b.tUs),
+    [editor.mouseEvents],
+  );
+
+  // Fetch real composited frames from Rust backend when the project contains visual media or custom wallpaper.
+  useEffect(() => {
+    if (!hasVisualMedia) {
+      setBackendFrame(null);
+      return;
+    }
+    const now = performance.now();
+    const minIntervalMs = isPlaying ? 200 : 120;
+    const delay = Math.max(0, minIntervalMs - (now - lastFetchRef.current));
+    const timer = window.setTimeout(() => {
+      const seq = ++frameReqRef.current;
+      lastFetchRef.current = performance.now();
+      api
+        .renderPreviewFrame(Math.round(playheadUs))
+        .then((dataUrl) => {
+          if (seq === frameReqRef.current) setBackendFrame(dataUrl);
+        })
+        .catch(() => {
+          if (seq === frameReqRef.current) setBackendFrame(null);
+        });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [hasVisualMedia, playheadUs, isPlaying, editor.project.style, editor.timeline, editor.redactions]);
+
   const activeZoom =
     editor.timeline.zooms.find((z) => playheadUs >= z.sourceStartUs && playheadUs < z.sourceEndUs) ??
     editor.timeline.zooms.find((z) => z.id === selectedZoomId) ??
@@ -45,6 +93,19 @@ export function PreviewCanvas({
 
     const w = canvas.width;
     const h = canvas.height;
+
+    if (backendFrame) {
+      let cancelled = false;
+      const img = new Image();
+      img.onload = () => {
+        if (!cancelled) ctx.drawImage(img, 0, 0, w, h);
+      };
+      img.src = backendFrame;
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const st = editor.project.style;
     const [c0, c1] = WALLPAPER_COLORS[st.wallpaper] ?? WALLPAPER_COLORS.gradient_midnight;
 
@@ -77,15 +138,12 @@ export function PreviewCanvas({
     drawRoundedRect(ctx, ox, oy, iw, ih, rad);
     ctx.clip();
 
-    // Spring zoom transform inside frame
-    const zScale = activeZoom && playheadUs >= activeZoom.sourceStartUs && playheadUs < activeZoom.sourceEndUs
-      ? activeZoom.scale
-      : 1.0;
-    const tx = activeZoom ? activeZoom.targetPoint.x : 0.5;
-    const ty = activeZoom ? activeZoom.targetPoint.y : 0.5;
-    ctx.translate(ox + iw * tx, oy + ih * ty);
+    // Spring-eased zoom transform matching Rust ZoomEvaluator
+    const evalZoom = evaluateSpringZoom(playheadUs, editor.timeline.zooms);
+    const zScale = evalZoom.scale;
+    ctx.translate(ox + iw * evalZoom.x, oy + ih * evalZoom.y);
     ctx.scale(zScale, zScale);
-    ctx.translate(-(ox + iw * tx), -(oy + ih * ty));
+    ctx.translate(-(ox + iw * evalZoom.x), -(oy + ih * evalZoom.y));
 
     // Mock desktop window chrome + code panel
     ctx.fillStyle = "#1c202a";
@@ -112,18 +170,24 @@ export function PreviewCanvas({
       }
     }
 
-    // Cursor + click ripple + keystroke badge
+    // Cursor + click ripple via O(log N) binary search
     if (st.cursorEnabled || st.clickEffectEnabled || st.keystrokeOverlayEnabled) {
-      const ev = findClosestEvent(editor.mouseEvents, playheadUs);
-      if (ev) {
+      const idx = findEventIndexAtOrBefore(sortedEvents, playheadUs);
+      if (idx >= 0) {
+        const ev = sortedEvents[idx];
         const cx = ox + ev.x * iw;
         const cy = oy + ev.y * ih;
-        if (st.clickEffectEnabled && editor.mouseEvents.some((e) => e.type === "left_down" && playheadUs >= e.tUs && playheadUs - e.tUs < 350_000)) {
-          ctx.beginPath();
-          ctx.arc(cx, cy, 24 * sf, 0, Math.PI * 2);
-          ctx.strokeStyle = "rgba(96, 175, 255, 0.78)";
-          ctx.lineWidth = 3 * sf;
-          ctx.stroke();
+        if (st.clickEffectEnabled) {
+          for (let j = idx; j >= 0 && playheadUs - sortedEvents[j].tUs < 350_000; j--) {
+            if (sortedEvents[j].type === "left_down") {
+              ctx.beginPath();
+              ctx.arc(cx, cy, 24 * sf, 0, Math.PI * 2);
+              ctx.strokeStyle = "rgba(96, 175, 255, 0.78)";
+              ctx.lineWidth = 3 * sf;
+              ctx.stroke();
+              break;
+            }
+          }
         }
         if (st.cursorEnabled) {
           ctx.beginPath();
@@ -138,11 +202,14 @@ export function PreviewCanvas({
           ctx.stroke();
         }
       }
-      if (st.keystrokeOverlayEnabled) {
-        const keyEv = editor.mouseEvents.find(
-          (e) => e.type === "key_down" && playheadUs >= e.tUs && playheadUs - e.tUs < 1_400_000,
-        );
-        if (keyEv?.keyCombo) {
+    }
+    ctx.restore();
+
+    if (st.keystrokeOverlayEnabled) {
+      const idx = findEventIndexAtOrBefore(sortedEvents, playheadUs);
+      for (let j = idx; j >= 0 && playheadUs - sortedEvents[j].tUs < 1_400_000; j--) {
+        const keyEv = sortedEvents[j];
+        if (keyEv.type === "key_down" && keyEv.keyCombo) {
           ctx.fillStyle = "rgba(18,22,32,0.85)";
           drawRoundedRect(ctx, ox + iw / 2 - 58 * sf, oy + ih - 52 * sf, 116 * sf, 32 * sf, 8 * sf);
           ctx.fill();
@@ -150,12 +217,12 @@ export function PreviewCanvas({
           ctx.font = `600 ${Math.max(12, 16 * sf)}px Segoe UI, sans-serif`;
           ctx.textAlign = "center";
           ctx.fillText(keyEv.keyCombo, ox + iw / 2, oy + ih - 31 * sf);
+          break;
         }
       }
     }
-    ctx.restore();
 
-    // 3. Portrait PiP with shrink-on-zoom
+    // 3. Portrait PiP with shrink-on-zoom and mirror support
     if (st.portraitMode !== "off") {
       let ps = st.portraitScale;
       if (st.portraitShrinkOnZoom && zScale > 1.01) {
@@ -182,9 +249,16 @@ export function PreviewCanvas({
       }
       ctx.fillStyle = "#3a4862";
       ctx.fill();
-      ctx.strokeStyle = "rgba(255,255,255,0.28)";
-      ctx.lineWidth = 2;
-      ctx.stroke();
+      ctx.clip();
+      if (st.portraitMirrored) {
+        ctx.translate(px + pw / 2, py + ph / 2);
+        ctx.scale(-1, 1);
+        ctx.translate(-(px + pw / 2), -(py + ph / 2));
+      }
+      ctx.fillStyle = "#dce4f0";
+      ctx.beginPath();
+      ctx.arc(px + pw * 0.48, py + ph * 0.38, Math.min(pw, ph) * 0.18, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
 
@@ -201,7 +275,7 @@ export function PreviewCanvas({
         ctx.fillText(cue.text, w / 2, h - 42 * sf);
       }
     }
-  }, [editor, playheadUs, activeZoom]);
+  }, [editor, playheadUs, backendFrame, sortedEvents]);
 
   return (
     <div className="preview-area">
@@ -251,14 +325,4 @@ function drawRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w:
   ctx.arcTo(x, y + h, x, y, rad);
   ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
-}
-
-function findClosestEvent(events: EditorStatePayload["mouseEvents"], us: number) {
-  if (events.length === 0) return null;
-  let best = events[0];
-  for (const e of events) {
-    if (e.tUs <= us) best = e;
-    else break;
-  }
-  return best;
 }

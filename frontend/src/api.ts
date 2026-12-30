@@ -48,6 +48,8 @@ export const api = {
   redoTimeline: () => invoke<EditorStatePayload>("redo_timeline"),
   attachTrack: (sourcePath: string, role: string) =>
     invoke<EditorStatePayload>("attach_track", { sourcePath, role }),
+  renderPreviewFrame: (sourceUs: number) =>
+    invoke<string>("render_preview_frame", { sourceUs }),
 
   runSilenceCut: () => invoke<EditorStatePayload>("run_silence_cut"),
   runFillerCut: () => invoke<EditorStatePayload>("run_filler_cut"),
@@ -55,6 +57,10 @@ export const api = {
   runIdleGapCut: () => invoke<EditorStatePayload>("run_idle_gap_cut"),
   runLlmRoughCut: () => invoke<EditorStatePayload>("run_llm_rough_cut"),
   runAudit: () => invoke<ProjectAuditReport>("run_audit"),
+  getSubtitles: (clean: boolean) =>
+    invoke<import("./types").SubtitleCue[]>("get_subtitles", { clean }),
+  getChapters: () =>
+    invoke<{ id: string; title: string; outputStartUs: number }[]>("get_chapters"),
   exportProject: (args: {
     format: string;
     preset: string;
@@ -69,4 +75,6 @@ export const api = {
   hasLlmApiKey: () => invoke<boolean>("has_llm_api_key"),
   deleteLlmApiKey: () => invoke<void>("delete_llm_api_key"),
   checkEnvironment: () => invoke<EnvironmentStatus>("check_environment"),
+  setExcludeFromCapture: (excluded: boolean) =>
+    invoke<void>("set_exclude_from_capture", { excluded }),
 };

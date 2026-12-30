@@ -5,16 +5,18 @@ $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("fc-verify-" + [System.Gu
 New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
-    Write-Host "==> 1/5 Cargo workspace unit & integration tests"
-    cargo test
-    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+    Write-Host "==> 1/6 Cargo workspace clippy & tests"
+    cargo clippy --workspace --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+    cargo test --workspace
+    if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace failed" }
 
-    Write-Host "==> 2/5 Build focuscut-cli (release)"
+    Write-Host "==> 2/6 Build focuscut-cli (release)"
     cargo build --release -p focuscut-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     $Cli = Join-Path (Get-Location) "target\release\focuscut-cli.exe"
 
-    Write-Host "==> 3/5 CLI 18-subcommand contract checks"
+    Write-Host "==> 3/6 CLI 18-subcommand contract checks"
     $Help = & $Cli --help | Out-String
     $Cmds = @(
         "make-sample", "inspect", "validate", "measure-sync", "measure-cuts",
@@ -29,7 +31,7 @@ try {
     & $Cli rough-cut --project $TmpDir --account __focuscut_missing_key__ *> $null
     if ($LASTEXITCODE -eq 0) { throw "online rough-cut must fail without API key" }
 
-    Write-Host "==> 4/5 Synthetic sample pipeline & real FFmpeg exports"
+    Write-Host "==> 4/6 Synthetic sample pipeline & real FFmpeg exports"
     $P = Join-Path $TmpDir "sample.focuscut"
     & $Cli make-sample --out $P | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "make-sample failed" }
@@ -59,6 +61,16 @@ try {
     )) {
         & $Cli @args | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "CLI failed: $($args -join ' ')" }
+    }
+
+    Push-Location $TmpDir
+    try {
+        & $Cli export --project $P --format srt --out bare_out.srt | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path "bare_out.srt")) {
+            throw "bare filename export failed"
+        }
+    } finally {
+        Pop-Location
     }
 
     $Streams = & ffprobe -v error -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 (Join-Path $P "derived\out.mp4") | Out-String

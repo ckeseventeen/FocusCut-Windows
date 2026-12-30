@@ -135,15 +135,36 @@ impl SubtitleGenerator {
             });
         };
 
+        let mut sorted_words: Vec<(usize, &Word)> = transcript.words.iter().enumerate().collect();
+        sorted_words.sort_by_key(|(_, w)| (w.start_us, w.end_us));
+        let mut word_cursor = 0usize;
+
         for seg in keeps {
             let mut bucket: Vec<MappedWord<'_>> = Vec::new();
             let mut prev_kept: Option<&Word> = None;
 
-            for (word_index, word) in transcript.words.iter().enumerate() {
+            while word_cursor < sorted_words.len() {
+                let (_, w) = sorted_words[word_cursor];
+                let mid = w.start_us + (w.end_us - w.start_us) / 2;
+                if mid < seg.source_start_us {
+                    word_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut scan = word_cursor;
+            while scan < sorted_words.len() {
+                let (word_index, word) = sorted_words[scan];
                 let mid = word.start_us + (word.end_us - word.start_us) / 2;
-                if !seg.range().contains_us(mid) {
+                if mid >= seg.source_end_us {
+                    if word.start_us >= seg.source_end_us {
+                        break;
+                    }
+                    scan += 1;
                     continue;
                 }
+                scan += 1;
                 if options.strip_certain_fillers && FillerWordDetector::is_certain_filler(&word.text) {
                     stripped += 1;
                     continue;

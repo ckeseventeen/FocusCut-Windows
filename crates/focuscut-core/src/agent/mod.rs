@@ -1,6 +1,7 @@
 pub mod auditor;
 pub mod context;
 pub mod proposal;
+mod proposal_apply;
 
 pub use auditor::{AuditFinding, AuditSeverity, ProjectAuditReport, ProjectAuditor};
 pub use context::{
